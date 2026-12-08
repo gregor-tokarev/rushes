@@ -5692,6 +5692,7 @@ dependencies = [
 name = "rushes"
 version = "0.1.26"
 dependencies = [
+ "async-signal",
  "chrono",
  "futures",
  "gpui-kit",

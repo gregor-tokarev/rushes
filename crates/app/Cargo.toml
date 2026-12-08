@@ -19,3 +19,6 @@ rushes-edit = { path = "../edit" }
 rushes-pipeline = { path = "../pipeline" }
 rushes-update = { path = "../update" }
 rushes-youtube = { path = "../youtube" }
+
+[target.'cfg(unix)'.dependencies]
+async-signal = "0.2"

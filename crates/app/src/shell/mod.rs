@@ -4,6 +4,7 @@ pub(crate) mod elements;
 mod launch_path;
 mod palette;
 mod sidebar;
+mod signals;
 mod startup;
 mod theme;
 mod title_bar;
@@ -36,6 +37,7 @@ use crate::wizard;
 
 pub use launch_path::extend_tool_path;
 use palette::CommandPalette;
+pub use signals::on_termination_signal;
 pub use startup::{InstanceLock, StartupProblem, adopt_legacy_data, open_startup_notice};
 pub use theme::{apply_theme, register_fonts};
 
