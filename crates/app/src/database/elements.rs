@@ -1,4 +1,4 @@
-//! Small presentation elements shared by the table and the board.
+//! Small presentation elements and icon helpers shared by table, board and properties.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
@@ -9,16 +9,57 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Selectable, Side, Sizable as _
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, InteractiveElement, Interactivity, IntoElement, ParentElement, RenderOnce, Role,
-    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, TestSupportExt as _, Window, div,
-    rems,
+    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, rems,
 };
-use rushes_core::{SelectOption, TagColor};
+use rushes_core::{BuiltinField, Column, PropertyDef, PropertyKind, SelectOption, TagColor, ViewKind};
 
 use super::colors::tag_colors;
 use super::format;
-use crate::ui::{menu_item, scrolling_menu};
 
-/// A colored, Notion-style value chip: select options, statuses and tags.
+pub(crate) const NO_OPTIONS_IN_TABLE: &str = "No options yet. Add them with Edit options… in the column’s menu.";
+pub(crate) const NO_OPTIONS_ON_PAGE: &str =
+    "No options yet. Add them with Edit options… in the property’s column menu in the Videos table.";
+
+pub(crate) fn view_icon(kind: ViewKind) -> IconName {
+    match kind {
+        ViewKind::Table => IconName::Sheet,
+        ViewKind::Board => IconName::SquareKanban,
+    }
+}
+
+pub(crate) fn kind_icon(kind: &PropertyKind) -> IconName {
+    match kind {
+        PropertyKind::Text => IconName::TextAlignStart,
+        PropertyKind::Number => IconName::Hash,
+        PropertyKind::Select { .. } => IconName::CircleChevronDown,
+        PropertyKind::MultiSelect { .. } => IconName::List,
+        PropertyKind::Date => IconName::Calendar,
+        PropertyKind::Checkbox => IconName::SquareCheck,
+        PropertyKind::Url => IconName::Link,
+    }
+}
+
+pub(crate) fn column_icon(column: Column, properties: &[PropertyDef]) -> IconName {
+    match column {
+        Column::Builtin(field) => match field {
+            BuiltinField::Title => IconName::ALargeSmall,
+            BuiltinField::Status => IconName::CircleDot,
+            BuiltinField::Format => IconName::CircleChevronDown,
+            BuiltinField::PublishDate => IconName::Calendar,
+            BuiltinField::Tags => IconName::Tags,
+            BuiltinField::Script => IconName::FileText,
+            BuiltinField::Edit => IconName::WandSparkles,
+            BuiltinField::Youtube => IconName::CirclePlay,
+            BuiltinField::Channel => IconName::CircleUser,
+            BuiltinField::CreatedAt | BuiltinField::UpdatedAt => IconName::Clock,
+        },
+        Column::Custom(id) => properties
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(IconName::TextAlignStart, |p| kind_icon(&p.kind)),
+    }
+}
+
 #[derive(IntoElement)]
 pub struct Chip {
     label: SharedString,
@@ -32,15 +73,11 @@ impl Chip {
         Self { label: label.into(), color, dot: false, suffix: None }
     }
 
-    /// Lead the label with a dot in the chip's color, the way workflow
-    /// states (status, pipeline, upload) are told apart from plain options.
     pub fn dot(mut self, dot: bool) -> Self {
         self.dot = dot;
         self
     }
 
-    /// Trail the label with `suffix`, such as a remove button, inside the
-    /// chip: the chip makes room for it, so it never covers the label.
     pub fn suffix(mut self, suffix: impl IntoElement) -> Self {
         self.suffix = Some(suffix.into_any_element());
         self
@@ -63,11 +100,6 @@ impl RenderOnce for Chip {
     }
 }
 
-/// A full-cell trigger for value pickers: left-aligned content, quiet hover
-/// and a pressed look while its popup is open.
-///
-/// Implements [`DropdownMenu`] so status, format and select cells open a
-/// standard [`gpui_kit::component::menu::PopupMenu`].
 #[derive(IntoElement)]
 pub struct CellButton {
     base: Stateful<Div>,
@@ -118,7 +150,6 @@ impl RenderOnce for CellButton {
         let hover = cx.theme().secondary_hover;
         self.base
             .role(Role::Button)
-            .test_support()
             .flex()
             .items_center()
             .gap_1()
@@ -133,29 +164,14 @@ impl RenderOnce for CellButton {
     }
 }
 
-/// The slot every table cell and header renders into: full width, content
-/// vertically centered.
-///
-/// A flex column, so a popup trigger's container stretches across the cell
-/// and the [`CellButton`] inside it fills the cell. Content that should keep
-/// its natural width, such as a lone [`Chip`], goes in an `h_flex` first.
 pub fn cell_slot(content: impl IntoElement) -> Div {
     v_flex().size_full().min_w_0().justify_center().child(content)
 }
 
-/// Read-only cell content, such as script stats or pipeline chips.
-///
-/// Inset like the content of a [`CellButton`] (its `px_2` less the
-/// `mx_neg_1` every cell trigger gets), so read-only values line up with
-/// editable ones and with the column header.
 pub fn static_cell(content: impl IntoElement) -> Div {
     h_flex().min_w_0().px_1().child(content)
 }
 
-/// One line of chips in a table cell. Chips that do not fit wrap onto lines
-/// the cell clips, so they are hidden whole instead of cut mid-word; a lone
-/// chip wider than the cell ends in an ellipsis. The cell's popover lists
-/// every value.
 pub fn chip_line(chips: impl IntoIterator<Item = AnyElement>) -> Div {
     h_flex()
         .flex_1()
@@ -164,15 +180,12 @@ pub fn chip_line(chips: impl IntoIterator<Item = AnyElement>) -> Div {
         .flex_wrap()
         .gap_1()
         .overflow_hidden()
-        .children(chips.into_iter().map(|chip| div().min_w_0().child(chip)))
+        .children(chips.into_iter().map(|c| div().min_w_0().child(c)))
 }
 
-/// A muted icon whose tooltip explains a newer attempt the cell does not show,
-/// such as a failed upload of a video that is already on YouTube.
 pub fn attempt_hint(id: ElementId, icon: IconName, tooltip: SharedString, cx: &App) -> impl IntoElement {
     div()
         .id(id)
-        .test_support()
         .flex_shrink_0()
         .role(Role::Image)
         .aria_label(tooltip.clone())
@@ -180,19 +193,15 @@ pub fn attempt_hint(id: ElementId, icon: IconName, tooltip: SharedString, cx: &A
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
 }
 
-/// The YouTube state of a video YouTube no longer has, with what that means as
-/// its tooltip.
 pub fn youtube_gone(id: ElementId) -> impl IntoElement {
     h_flex()
         .id(id)
-        .test_support()
         .min_w_0()
         .aria_label(format::YOUTUBE_GONE_CHIP)
         .child(Chip::new(format::YOUTUBE_GONE_CHIP, TagColor::Gray).dot(true))
         .tooltip(|window, cx| Tooltip::new(format::YOUTUBE_GONE_DETAIL).build(window, cx))
 }
 
-/// A small count on a toolbar trigger, e.g. the number of active filters.
 pub fn count_badge(count: usize, cx: &App) -> Div {
     h_flex()
         .h_4()
@@ -206,28 +215,16 @@ pub fn count_badge(count: usize, cx: &App) -> Div {
         .child(count.to_string())
 }
 
-/// Muted placeholder for an empty cell value.
 pub fn empty_value(cx: &App) -> Div {
     div().text_color(cx.theme().muted_foreground.opacity(0.6)).child("—")
 }
 
-/// A small icon in the muted foreground, for labels and metadata.
 pub fn muted_icon(icon: IconName, cx: &App) -> Icon {
     Icon::new(icon).xsmall().text_color(cx.theme().muted_foreground)
 }
 
-/// Where a select without options sends the creator, from a table cell.
-pub(crate) const NO_OPTIONS_IN_TABLE: &str = "No options yet. Add them with Edit options… in the column’s menu.";
-/// Where a select without options sends the creator, from the video page.
-pub(crate) const NO_OPTIONS_ON_PAGE: &str =
-    "No options yet. Add them with Edit options… in the property’s column menu in the Videos table.";
-
-/// The menu of a select value, the same in table cells and on the video page:
-/// one item per option, the current one ticked, and Clear once a value is set.
-/// Without options it says `no_options`.
 pub(crate) fn select_menu(
     menu: PopupMenu,
-    window: &Window,
     options: &[SelectOption],
     current: Option<&str>,
     no_options: &'static str,
@@ -236,9 +233,8 @@ pub(crate) fn select_menu(
     if options.is_empty() {
         return menu.label(no_options);
     }
-    let menu = options.iter().fold(scrolling_menu(menu, window).check_side(Side::Right), |menu, option| {
-        let (name, color, id) = (option.name.clone(), option.color, option.id.clone());
-        let set = set.clone();
+    let menu = options.iter().fold(menu.scrollable(true).check_side(Side::Right), |menu, option| {
+        let (name, color, id, set) = (option.name.clone(), option.color, option.id.clone(), set.clone());
         menu.item(
             PopupMenuItem::element(move |_, _| Chip::new(name.clone(), color))
                 .checked(current == Some(option.id.as_str()))
@@ -246,14 +242,11 @@ pub(crate) fn select_menu(
         )
     });
     match current {
-        Some(_) => menu.separator().item(menu_item("Clear").icon(IconName::X).on_click(move |_, _, cx| set(None, cx))),
+        Some(_) => menu.separator().item(PopupMenuItem::new("Clear").icon(IconName::X).on_click(move |_, _, cx| set(None, cx))),
         None => menu,
     }
 }
 
-/// The checklist of a multi-select value, the same in table cells and on the
-/// video page: a popover that stays open while options are ticked. Without
-/// options it says `no_options`.
 pub(crate) fn multi_select_list(
     options: &[SelectOption],
     selected: &[String],
@@ -265,12 +258,11 @@ pub(crate) fn multi_select_list(
         .gap_1()
         .min_w_48()
         .children(options.iter().map(|option| {
-            let (toggle, option_id) = (toggle.clone(), option.id.clone());
-            // The chip is the checkbox's label, so the whole option row toggles it.
+            let (toggle, id) = (toggle.clone(), option.id.clone());
             Checkbox::new(SharedString::from(format!("option-{}", option.id)))
                 .accessibility_label(option.name.clone())
                 .checked(selected.contains(&option.id))
-                .on_click(move |_, _, cx| toggle(&option_id, cx))
+                .on_click(move |_, _, cx| toggle(&id, cx))
                 .child(h_flex().child(Chip::new(option.name.clone(), option.color)))
         }))
         .when(options.is_empty(), |this| {

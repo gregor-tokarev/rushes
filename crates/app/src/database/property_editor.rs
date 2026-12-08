@@ -15,24 +15,17 @@ use gpui_kit::{
 use rushes_core::{PropertyDef, PropertyId, PropertyKind, SelectOption, TagColor};
 
 use super::colors::tag_colors;
-use super::elements::Chip;
-use super::icons::kind_icon;
+use super::elements::{Chip, kind_icon};
 use super::panel::TEXT_ENTRY_CONTEXT;
 use crate::ui::dialog::form_footer;
-use crate::ui::{menu_item, scrolling_menu};
 
-/// What the property dialog edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PropertyEditorMode {
-    /// A new property: name, type and options.
     Create,
-    /// Only the name of an existing property.
     Rename,
-    /// Name and options of an existing property; its type is fixed.
     Edit,
 }
 
-/// Property types offered for new properties, in menu order.
 const KINDS: [fn() -> PropertyKind; 7] = [
     || PropertyKind::Text,
     || PropertyKind::Number,
@@ -52,10 +45,8 @@ struct OptionDraft {
 pub(crate) struct PropertyEditor {
     mode: PropertyEditorMode,
     existing: Option<PropertyDef>,
-    /// Position given to a new property.
     position: i32,
     name: Entity<InputState>,
-    /// The type, with its options kept in `options` while editing.
     kind: PropertyKind,
     options: Vec<OptionDraft>,
     new_option: Entity<InputState>,
@@ -71,17 +62,17 @@ impl PropertyEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let current_name = existing.as_ref().map(|def| def.name.clone()).unwrap_or_default();
+        let current_name = existing.as_ref().map(|d| d.name.clone()).unwrap_or_default();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Property name").default_value(current_name));
         let new_option = cx.new(|cx| InputState::new(window, cx).placeholder("Add an option…"));
-        let kind = existing.as_ref().map_or(PropertyKind::Text, |def| def.kind.clone());
+        let kind = existing.as_ref().map_or(PropertyKind::Text, |d| d.kind.clone());
         let options = kind
             .options()
             .iter()
-            .map(|option| OptionDraft {
-                id: option.id.clone(),
-                color: option.color,
-                name: cx.new(|cx| InputState::new(window, cx).default_value(option.name.clone())),
+            .map(|o| OptionDraft {
+                id: o.id.clone(),
+                color: o.color,
+                name: cx.new(|cx| InputState::new(window, cx).default_value(o.name.clone())),
             })
             .collect();
         let subscriptions =
@@ -89,17 +80,14 @@ impl PropertyEditor {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let name = input.read(cx).value().trim().to_string();
                     if !name.is_empty() {
-                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                        input.update(cx, |i, cx| i.set_value("", window, cx));
                         this.add_option(name, window, cx);
                     }
                 }
             })];
-
         Self { mode, existing, position, name, kind, options, new_option, error: None, _subscriptions: subscriptions }
     }
 
-    /// Opens `editor` in a dialog; committing hands the property to `save`.
-    /// The database and the video page both add and edit properties here.
     pub fn open(
         editor: Entity<Self>,
         save: impl Fn(PropertyDef, &mut App) + 'static,
@@ -107,16 +95,14 @@ impl PropertyEditor {
         cx: &mut App,
     ) {
         let save = std::rc::Rc::new(save);
-        let mode = editor.read(cx).mode;
-        let (title, commit) = match mode {
+        let (title, commit) = match editor.read(cx).mode {
             PropertyEditorMode::Create => ("New property", "Create"),
             PropertyEditorMode::Rename => ("Rename property", "Rename"),
             PropertyEditorMode::Edit => ("Edit property", "Save"),
         };
         let name = editor.read(cx).name.clone();
         window.open_dialog(cx, move |dialog, window, _| {
-            let editor = editor.clone();
-            let save = save.clone();
+            let (editor, save) = (editor.clone(), save.clone());
             dialog
                 .title(title)
                 .width(window.rem_size() * 28.)
@@ -128,19 +114,17 @@ impl PropertyEditor {
                         true
                     }
                     Err(error) => {
-                        editor.update(cx, |editor, cx| {
-                            editor.error = Some(error);
+                        editor.update(cx, |e, cx| {
+                            e.error = Some(error);
                             cx.notify();
                         });
                         false
                     }
                 })
         });
-        // Opening the dialog focuses the dialog itself; the name comes first.
-        name.update(cx, |input, cx| input.focus(window, cx));
+        name.update(cx, |i, cx| i.focus(window, cx));
     }
 
-    /// The property the form describes, or what to fix first.
     fn build(&self, cx: &App) -> Result<PropertyDef, SharedString> {
         let name = self.name.read(cx).value().trim().to_string();
         if name.is_empty() {
@@ -149,14 +133,13 @@ impl PropertyEditor {
         let mut options: Vec<SelectOption> = self
             .options
             .iter()
-            .filter_map(|draft| {
-                let name = draft.name.read(cx).value().trim().to_string();
-                (!name.is_empty()).then(|| SelectOption { id: draft.id.clone(), name, color: draft.color })
+            .filter_map(|d| {
+                let n = d.name.read(cx).value().trim().to_string();
+                (!n.is_empty()).then(|| SelectOption { id: d.id.clone(), name: n, color: d.color })
             })
             .collect();
-        // An option typed but not yet added with Enter is still meant.
         let pending = self.new_option.read(cx).value().trim().to_string();
-        if !pending.is_empty() && !options.iter().any(|option| option.name.eq_ignore_ascii_case(&pending)) {
+        if !pending.is_empty() && !options.iter().any(|o| o.name.eq_ignore_ascii_case(&pending)) {
             options.push(SelectOption {
                 id: PropertyId::new().to_string(),
                 name: pending,
@@ -166,7 +149,7 @@ impl PropertyEditor {
         let kind = match &self.kind {
             PropertyKind::Select { .. } => PropertyKind::Select { options },
             PropertyKind::MultiSelect { .. } => PropertyKind::MultiSelect { options },
-            kind => kind.clone(),
+            k => k.clone(),
         };
         Ok(match &self.existing {
             Some(existing) => PropertyDef { name, kind, ..existing.clone() },
@@ -175,8 +158,7 @@ impl PropertyEditor {
     }
 
     fn add_option(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let exists = self.options.iter().any(|draft| draft.name.read(cx).value().trim().eq_ignore_ascii_case(&name));
-        if exists {
+        if self.options.iter().any(|d| d.name.read(cx).value().trim().eq_ignore_ascii_case(&name)) {
             return;
         }
         self.options.push(OptionDraft {
@@ -190,30 +172,28 @@ impl PropertyEditor {
     fn render_kind_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = cx.weak_entity();
         let current = self.kind.label();
-        // Icon and label form one child so the caret's `justify_between`
-        // keeps them at the leading edge.
         Button::new("property-kind")
             .outline()
             .w_full()
-            .accessibility_label(self.kind.label())
-            .child(h_flex().gap_2().child(Icon::new(kind_icon(&self.kind)).small()).child(self.kind.label()))
+            .accessibility_label(current)
+            .child(h_flex().gap_2().child(Icon::new(kind_icon(&self.kind)).small()).child(current))
             .dropdown_caret(true)
             .disabled(self.existing.is_some())
-            .dropdown_menu(move |menu, window, _| {
-                // Each item has an icon, so the check goes on the trailing side.
-                KINDS.iter().fold(scrolling_menu(menu, window).check_side(Side::Right), |menu, kind| {
+            .dropdown_menu(move |menu, _, _| {
+                KINDS.iter().fold(menu.scrollable(true).check_side(Side::Right), |menu, kind| {
                     let kind = kind();
-                    let editor = editor.clone();
-                    let chosen = kind.clone();
-                    menu.item(menu_item(kind.label()).icon(kind_icon(&kind)).checked(kind.label() == current).on_click(
-                        move |_, _, cx| {
-                            let kind = chosen.clone();
-                            _ = editor.update(cx, |editor, cx| {
-                                editor.kind = kind;
-                                cx.notify();
-                            });
-                        },
-                    ))
+                    let (editor, chosen) = (editor.clone(), kind.clone());
+                    menu.item(
+                        PopupMenuItem::new(kind.label()).icon(kind_icon(&kind)).checked(kind.label() == current).on_click(
+                            move |_, _, cx| {
+                                let kind = chosen.clone();
+                                _ = editor.update(cx, |e, cx| {
+                                    e.kind = kind;
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
                 })
             })
     }
@@ -226,9 +206,7 @@ impl PropertyEditor {
             .children(self.options.iter().map(|draft| {
                 let dot = tag_colors(draft.color, cx).dot;
                 let (id, current) = (draft.id.clone(), draft.color);
-                let color_editor = editor.clone();
-                let remove_editor = editor.clone();
-                let remove_id = id.clone();
+                let (color_editor, remove_editor, remove_id) = (editor.clone(), editor.clone(), id.clone());
                 h_flex()
                     .gap_1()
                     .child(
@@ -239,16 +217,14 @@ impl PropertyEditor {
                             .child(div().size_3().rounded_full().bg(dot))
                             .dropdown_menu(move |menu, _, _| {
                                 TagColor::ALL.into_iter().fold(menu, |menu, color| {
-                                    let editor = color_editor.clone();
-                                    let id = id.clone();
+                                    let (editor, id) = (color_editor.clone(), id.clone());
                                     menu.item(
                                         PopupMenuItem::element(move |_, _| Chip::new(color.label(), color))
                                             .checked(color == current)
                                             .on_click(move |_, _, cx| {
-                                                _ = editor.update(cx, |editor, cx| {
-                                                    if let Some(draft) = editor.options.iter_mut().find(|d| d.id == id)
-                                                    {
-                                                        draft.color = color;
+                                                _ = editor.update(cx, |e, cx| {
+                                                    if let Some(d) = e.options.iter_mut().find(|d| d.id == id) {
+                                                        d.color = color;
                                                         cx.notify();
                                                     }
                                                 });
@@ -265,8 +241,8 @@ impl PropertyEditor {
                             .icon(IconName::X)
                             .tooltip("Remove option")
                             .on_click(move |_, _, cx| {
-                                _ = remove_editor.update(cx, |editor, cx| {
-                                    editor.options.retain(|draft| draft.id != remove_id);
+                                _ = remove_editor.update(cx, |e, cx| {
+                                    e.options.retain(|d| d.id != remove_id);
                                     cx.notify();
                                 });
                             }),
@@ -293,14 +269,10 @@ impl Render for PropertyEditor {
                 this.child(v_flex().gap_1p5().child(field_label("Type", cx)).child(self.render_kind_picker(cx)))
             })
             .when(has_options && self.mode != PropertyEditorMode::Rename, |this| this.child(self.render_options(cx)))
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
-            })
+            .when_some(self.error.clone(), |this, e| this.child(div().text_sm().text_color(cx.theme().danger).child(e)))
     }
 }
 
-/// The color of the option added after `count` others: the palette in turn,
-/// so neighbouring options differ, with gray left for the default.
 fn option_color(count: usize) -> TagColor {
     TagColor::ALL[1 + count % (TagColor::ALL.len() - 1)]
 }

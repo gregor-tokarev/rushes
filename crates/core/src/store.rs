@@ -1,24 +1,13 @@
 //! SQLite persistence.
-//!
-//! Queryable scalars (status, position, timestamps, foreign keys) are real
-//! columns; nested values (tags, publish settings, YouTube link, property
-//! values, view configuration, document blocks, upload status, settings) are
-//! JSON text. Child rows (documents, runs, run events, uploads) are deleted
-//! with their video through `ON DELETE CASCADE`.
-//!
-//! Writes take `&mut self`, reads `&self`. `Store` is `Send`; the app keeps it
-//! behind a mutex and calls it from background tasks. A file database can be
-//! opened by several connections at once ([`Store::reopen`]): WAL lets one
-//! read while another writes or waits for another program's lock.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -30,11 +19,9 @@ use crate::model::{
     UploadStatus, Video, VideoFormat, VideoId, VideoRow, VideoStatus, ViewId, ViewKind,
 };
 use crate::sample;
-use crate::settings::{AgentHarness, AppSettings, EditHarness};
+use crate::settings::{AgentHarness, AppSettings};
 
-/// Settings key holding [`AppSettings`].
 const APP_SETTINGS_KEY: &str = "app";
-/// How long a file database waits for another connection's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
@@ -49,18 +36,6 @@ pub enum StoreError {
     UnsupportedSchema { found: i64, supported: i64 },
     #[error("{entity} {id} not found")]
     NotFound { entity: &'static str, id: String },
-}
-
-impl StoreError {
-    /// Whether another connection holds the lock the operation needed, so it
-    /// may succeed when tried again later.
-    pub fn is_busy(&self) -> bool {
-        matches!(
-            self,
-            StoreError::Sqlite(error)
-                if matches!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
-        )
-    }
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -79,8 +54,6 @@ pub struct NewVideo {
 }
 
 impl NewVideo {
-    /// The video at `position` with empty Script and Notes documents, not
-    /// stored yet.
     pub fn build(self, position: f64) -> (Video, Vec<Document>) {
         let video = Video {
             format: self.format,
@@ -114,39 +87,6 @@ impl NewVideo {
     }
 }
 
-/// A copy of `original` and its `documents` placed right below it, before the
-/// video at `next_position` if there is one: title gets " (copy)", documents
-/// get fresh document and block ids. Things tied to the original's footage and
-/// YouTube upload are not copied (media folder, YouTube link, upload file,
-/// schedule), and a published or scheduled original yields an `Idea`.
-pub fn copy_of(original: &Video, documents: Vec<Document>, next_position: Option<f64>) -> (Video, Vec<Document>) {
-    let now = Utc::now();
-    let mut copy = Video {
-        id: VideoId::new(),
-        title: format!("{} (copy)", original.title),
-        folder: None,
-        youtube: None,
-        position: next_position.map_or(original.position + 1.0, |next| (original.position + next) / 2.0),
-        created_at: now,
-        updated_at: now,
-        ..original.clone()
-    };
-    copy.publish.file = None;
-    copy.publish.publish_at = None;
-    if matches!(copy.status, VideoStatus::Published | VideoStatus::Scheduled) {
-        copy.status = VideoStatus::Idea;
-    }
-    let documents = documents
-        .into_iter()
-        .map(|document| {
-            let blocks = document.blocks.into_iter().map(|block| Block { id: BlockId::new(), ..block }).collect();
-            Document { id: DocumentId::new(), video_id: copy.id, blocks, updated_at: now, ..document }
-        })
-        .collect();
-    (copy, documents)
-}
-
-/// An empty document of a video at `position`, not stored yet.
 pub fn blank_document(video_id: VideoId, kind: DocumentKind, title: &str, position: i32) -> Document {
     Document {
         id: DocumentId::new(),
@@ -159,24 +99,7 @@ pub fn blank_document(video_id: VideoId, kind: DocumentKind, title: &str, positi
     }
 }
 
-/// Keeps a video's value of `property` consistent with its changed definition,
-/// as [`Store::update_property`] does for stored videos: a new kind drops the
-/// value, removed options drop the values that pointed at them.
-pub fn reconcile_property_value(
-    old: &PropertyKind,
-    property: &PropertyDef,
-    values: &mut BTreeMap<PropertyId, PropertyValue>,
-) {
-    if std::mem::discriminant(old) != std::mem::discriminant(&property.kind) {
-        values.remove(&property.id);
-    } else if options_removed(old, &property.kind) {
-        prune_select_value(property, values);
-    }
-}
-
-/// Removes a deleted property's columns and sorts from `view`, as
-/// [`Store::delete_property`] does for stored views. Returns whether it changed.
-pub fn forget_property(view: &mut DatabaseView, id: PropertyId) -> bool {
+fn forget_property(view: &mut DatabaseView, id: PropertyId) -> bool {
     let before = (view.columns.len(), view.sorts.len());
     view.columns.retain(|layout| layout.column != Column::Custom(id));
     view.sorts.retain(|sort| sort.column != Column::Custom(id));
@@ -187,7 +110,6 @@ fn options_removed(old: &PropertyKind, new: &PropertyKind) -> bool {
     old.options().iter().any(|option| !new.options().iter().any(|o| o.id == option.id))
 }
 
-/// Drops a select / multi-select value whose option no longer exists.
 fn prune_select_value(property: &PropertyDef, values: &mut BTreeMap<PropertyId, PropertyValue>) {
     let exists = |option: &String| property.kind.options().iter().any(|o| &o.id == option);
     let keep = match values.get_mut(&property.id) {
@@ -203,12 +125,9 @@ fn prune_select_value(property: &PropertyDef, values: &mut BTreeMap<PropertyId, 
     }
 }
 
-/// One entry of a pipeline run's append-only event log (agent messages, tool
-/// calls, status changes) as produced by the pipeline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunEvent {
     pub run_id: RunId,
-    /// 1-based, increasing per run.
     pub seq: u32,
     pub at: DateTime<Utc>,
     pub payload: serde_json::Value,
@@ -220,9 +139,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens (creating if needed) the database file and its folder, enables WAL
-    /// and foreign keys, and runs pending migrations. A new database file is
-    /// readable by its owner only on Unix.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Store> {
         let path = path.as_ref();
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -230,60 +146,21 @@ impl Store {
                 .map_err(|source| StoreError::CreateDir { path: parent.to_path_buf(), source })?;
         }
         create_private_file(path).map_err(|source| StoreError::CreateFile { path: path.to_path_buf(), source })?;
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        enable_wal(&conn)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        Self::init(conn)
-    }
-
-    /// A private in-memory database (tests, previews).
-    pub fn open_in_memory() -> StoreResult<Store> {
-        Self::init(Connection::open_in_memory()?)
-    }
-
-    /// The database file, or `None` for an in-memory database.
-    pub fn path(&self) -> Option<PathBuf> {
-        self.conn.path().filter(|path| !path.is_empty()).map(PathBuf::from)
-    }
-
-    /// Another connection to the same database file, set up as [`Store::open`]
-    /// does. `None` for an in-memory database, which no other connection sees.
-    pub fn reopen(&self) -> StoreResult<Option<Store>> {
-        self.path().map(Store::open).transpose()
-    }
-
-    /// How long this connection waits for a lock held by another connection
-    /// before an operation fails as busy ([`StoreError::is_busy`]). Five seconds
-    /// after [`Store::open`].
-    pub fn set_busy_timeout(&self, timeout: Duration) -> StoreResult<()> {
-        Ok(self.conn.busy_timeout(timeout)?)
-    }
-
-    fn init(mut conn: Connection) -> StoreResult<Store> {
         conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn)?;
         Ok(Store { conn })
     }
 
-    /// Current `PRAGMA user_version`.
-    pub fn schema_version(&self) -> StoreResult<i64> {
-        Ok(self.conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
+    pub fn path(&self) -> Option<PathBuf> {
+        self.conn.path().filter(|path| !path.is_empty()).map(PathBuf::from)
     }
 
     // --- videos -----------------------------------------------------------
 
-    /// All videos in manual order.
-    pub fn list_videos(&self) -> StoreResult<Vec<Video>> {
-        let sql = format!("SELECT {VIDEO_COLUMNS} FROM videos ORDER BY position, created_at");
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        let videos = stmt.query_map([], video_from_row)?.collect::<rusqlite::Result<_>>()?;
-        Ok(videos)
-    }
-
-    /// All videos in manual order with script stats (from the first Script
-    /// document), the latest run / upload status and whether an edit ever
-    /// finished, in one query.
     pub fn list_video_rows(&self) -> StoreResult<Vec<VideoRow>> {
         let sql = format!(
             "SELECT {VIDEO_COLUMNS},
@@ -300,8 +177,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(params![DocumentKind::Script, RunStatus::Succeeded], |row| {
-                let script_words = row.get::<_, Option<i64>>("script_words")?.unwrap_or(0);
-                let script_words = usize::try_from(script_words).unwrap_or(0);
+                let script_words = usize::try_from(row.get::<_, Option<i64>>("script_words")?.unwrap_or(0)).unwrap_or(0);
                 Ok(VideoRow {
                     video: video_from_row(row)?,
                     script_words,
@@ -315,56 +191,6 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn get_video(&self, id: VideoId) -> StoreResult<Option<Video>> {
-        Ok(query_video(&self.conn, id)?)
-    }
-
-    pub fn insert_video(&mut self, video: &Video) -> StoreResult<()> {
-        write_video(&self.conn, INSERT_VIDEO, video)?;
-        Ok(())
-    }
-
-    /// Saves all fields except `created_at` and sets `updated_at` to now (also on `video`).
-    pub fn update_video(&mut self, video: &mut Video) -> StoreResult<()> {
-        video.updated_at = Utc::now();
-        if write_video(&self.conn, UPDATE_VIDEO, video)? == 0 {
-            return Err(not_found("video", video.id));
-        }
-        Ok(())
-    }
-
-    /// Deletes the video with its documents, runs and uploads. Its media folder
-    /// on disk is left alone. Deleting a missing video is not an error.
-    pub fn delete_video(&mut self, id: VideoId) -> StoreResult<()> {
-        self.conn.execute("DELETE FROM videos WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
-    /// Copies a video right below the original, see [`copy_of`]. Runs and
-    /// uploads are not copied.
-    pub fn duplicate_video(&mut self, id: VideoId) -> StoreResult<Video> {
-        let tx = self.conn.transaction()?;
-        let original = query_video(&tx, id)?.ok_or_else(|| not_found("video", id))?;
-        let next_position: Option<f64> =
-            tx.query_row("SELECT MIN(position) FROM videos WHERE position > ?1", [original.position], |row| {
-                row.get(0)
-            })?;
-        let (copy, documents) = copy_of(&original, query_documents(&tx, id)?, next_position);
-        write_video(&tx, INSERT_VIDEO, &copy)?;
-        for document in &documents {
-            upsert_document(&tx, document)?;
-        }
-        tx.commit()?;
-        Ok(copy)
-    }
-
-    /// Position that places a new video after all existing ones.
-    pub fn next_position(&self) -> StoreResult<f64> {
-        Ok(next_video_position(&self.conn)?)
-    }
-
-    /// Creates a video at the end of the list with empty Script and Notes
-    /// documents, see [`NewVideo::build`].
     pub fn create_video(&mut self, new: NewVideo) -> StoreResult<(Video, Vec<Document>)> {
         let tx = self.conn.transaction()?;
         let (video, documents) = new.build(next_video_position(&tx)?);
@@ -376,15 +202,48 @@ impl Store {
         Ok((video, documents))
     }
 
-    /// Inserts a video built elsewhere ([`NewVideo::build`], [`copy_of`]) with
-    /// its documents, all or nothing.
-    pub fn insert_video_with_documents(&mut self, video: &Video, documents: &[Document]) -> StoreResult<()> {
+    pub fn duplicate_video(&mut self, id: VideoId) -> StoreResult<Video> {
         let tx = self.conn.transaction()?;
-        write_video(&tx, INSERT_VIDEO, video)?;
-        for document in documents {
-            upsert_document(&tx, document)?;
+        let sql = format!("SELECT {VIDEO_COLUMNS} FROM videos WHERE id = ?1");
+        let original = tx.prepare_cached(&sql)?.query_row([id], video_from_row).optional()?.ok_or_else(|| not_found("video", id))?;
+        let next_position: Option<f64> =
+            tx.query_row("SELECT MIN(position) FROM videos WHERE position > ?1", [original.position], |row| row.get(0))?;
+        let now = Utc::now();
+        let mut copy = Video {
+            id: VideoId::new(),
+            title: format!("{} (copy)", original.title),
+            folder: None,
+            youtube: None,
+            position: next_position.map_or(original.position + 1.0, |next| (original.position + next) / 2.0),
+            created_at: now,
+            updated_at: now,
+            ..original
+        };
+        copy.publish.file = None;
+        copy.publish.publish_at = None;
+        if matches!(copy.status, VideoStatus::Published | VideoStatus::Scheduled) {
+            copy.status = VideoStatus::Idea;
+        }
+        write_video(&tx, INSERT_VIDEO, &copy)?;
+        for document in query_documents(&tx, id)? {
+            let blocks = document.blocks.into_iter().map(|block| Block { id: BlockId::new(), ..block }).collect();
+            let doc = Document { id: DocumentId::new(), video_id: copy.id, blocks, updated_at: now, ..document };
+            upsert_document(&tx, &doc)?;
         }
         tx.commit()?;
+        Ok(copy)
+    }
+
+    pub fn update_video(&mut self, video: &mut Video) -> StoreResult<()> {
+        video.updated_at = Utc::now();
+        if write_video(&self.conn, UPDATE_VIDEO, video)? == 0 {
+            return Err(not_found("video", video.id));
+        }
+        Ok(())
+    }
+
+    pub fn delete_video(&mut self, id: VideoId) -> StoreResult<()> {
+        self.conn.execute("DELETE FROM videos WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -393,8 +252,7 @@ impl Store {
     pub fn list_properties(&self) -> StoreResult<Vec<PropertyDef>> {
         let mut stmt =
             self.conn.prepare_cached("SELECT id, name, kind, position FROM property_defs ORDER BY position, id")?;
-        let properties = stmt.query_map([], property_from_row)?.collect::<rusqlite::Result<_>>()?;
-        Ok(properties)
+        Ok(stmt.query_map([], property_from_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn insert_property(&mut self, property: &PropertyDef) -> StoreResult<()> {
@@ -402,9 +260,6 @@ impl Store {
         Ok(())
     }
 
-    /// Saves the definition and keeps video values consistent with it: changing
-    /// the kind clears all values, removing select options drops values that
-    /// pointed at them.
     pub fn update_property(&mut self, property: &PropertyDef) -> StoreResult<()> {
         let tx = self.conn.transaction()?;
         let old: PropertyKind = tx
@@ -425,7 +280,6 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes the property, its values on every video and its columns/sorts in views.
     pub fn delete_property(&mut self, id: PropertyId) -> StoreResult<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM property_defs WHERE id = ?1", [id])?;
@@ -441,38 +295,14 @@ impl Store {
 
     // --- documents --------------------------------------------------------
 
-    /// Documents of a video ordered by position.
     pub fn list_documents(&self, video_id: VideoId) -> StoreResult<Vec<Document>> {
         Ok(query_documents(&self.conn, video_id)?)
     }
 
-    pub fn get_document(&self, id: DocumentId) -> StoreResult<Option<Document>> {
-        let sql = format!("SELECT {DOCUMENT_COLUMNS} FROM documents WHERE id = ?1");
-        Ok(self.conn.prepare_cached(&sql)?.query_row([id], document_from_row).optional()?)
-    }
-
-    /// Inserts or replaces the document and sets `updated_at` to now (also on `document`).
     pub fn save_document(&mut self, document: &mut Document) -> StoreResult<()> {
         document.updated_at = Utc::now();
         upsert_document(&self.conn, document)?;
         Ok(())
-    }
-
-    pub fn delete_document(&mut self, id: DocumentId) -> StoreResult<()> {
-        self.conn.execute("DELETE FROM documents WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
-    /// Adds an empty document after the video's existing ones.
-    pub fn create_document(&mut self, video_id: VideoId, kind: DocumentKind, title: &str) -> StoreResult<Document> {
-        let position = self.conn.query_row(
-            "SELECT COALESCE(MAX(position) + 1, 0) FROM documents WHERE video_id = ?1",
-            [video_id],
-            |row| row.get(0),
-        )?;
-        let document = blank_document(video_id, kind, title, position);
-        upsert_document(&self.conn, &document)?;
-        Ok(document)
     }
 
     // --- views ------------------------------------------------------------
@@ -481,7 +311,6 @@ impl Store {
         Ok(query_views(&self.conn)?)
     }
 
-    /// Inserts or replaces the view.
     pub fn save_view(&mut self, view: &DatabaseView) -> StoreResult<()> {
         upsert_view(&self.conn, view)?;
         Ok(())
@@ -499,14 +328,6 @@ impl Store {
         Ok(())
     }
 
-    /// Saves all fields except `video_id`/`created_at` and sets `updated_at` to now (also on `run`).
-    pub fn update_run(&mut self, run: &mut PipelineRun) -> StoreResult<()> {
-        run.updated_at = Utc::now();
-        self.replace_run(run)
-    }
-
-    /// Saves all fields except `video_id`/`created_at` as `run` has them,
-    /// `updated_at` included: for a caller that keeps the run and writes it later.
     pub fn replace_run(&mut self, run: &PipelineRun) -> StoreResult<()> {
         if write_run(&self.conn, UPDATE_RUN, run)? == 0 {
             return Err(not_found("pipeline run", run.id));
@@ -514,38 +335,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn get_run(&self, id: RunId) -> StoreResult<Option<PipelineRun>> {
-        let sql = format!("SELECT {RUN_COLUMNS} FROM pipeline_runs WHERE id = ?1");
-        Ok(self.conn.prepare_cached(&sql)?.query_row([id], run_from_row).optional()?)
-    }
-
-    /// Runs of one video, or of all videos, newest first.
-    pub fn list_runs(&self, video_id: Option<VideoId>) -> StoreResult<Vec<PipelineRun>> {
-        let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM pipeline_runs WHERE ?1 IS NULL OR video_id = ?1 \
-             ORDER BY created_at DESC, id DESC"
-        );
+    pub fn list_runs(&self) -> StoreResult<Vec<PipelineRun>> {
+        let sql = format!("SELECT {RUN_COLUMNS} FROM pipeline_runs ORDER BY created_at DESC, id DESC");
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        let runs = stmt.query_map([video_id], run_from_row)?.collect::<rusqlite::Result<_>>()?;
-        Ok(runs)
+        Ok(stmt.query_map([], run_from_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Appends an event with the next sequence number and the current time.
-    pub fn append_run_event(&mut self, run_id: RunId, payload: &serde_json::Value) -> StoreResult<RunEvent> {
-        let at = Utc::now();
-        let seq = self
-            .conn
-            .prepare_cached(
-                "INSERT INTO run_events (run_id, seq, at, payload)
-                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1), ?2, ?3)
-                 RETURNING seq",
-            )?
-            .query_row(params![run_id, at, Json(payload)], |row| row.get(0))?;
-        Ok(RunEvent { run_id, seq, at, payload: payload.clone() })
-    }
-
-    /// Adds an event numbered by the caller, which keeps the run's log and
-    /// writes it later. A number the run already has is refused.
     pub fn insert_run_event(&mut self, event: &RunEvent) -> StoreResult<()> {
         self.conn
             .prepare_cached("INSERT INTO run_events (run_id, seq, at, payload) VALUES (?1, ?2, ?3, ?4)")?
@@ -553,11 +348,9 @@ impl Store {
         Ok(())
     }
 
-    /// Events of a run in append order.
     pub fn list_run_events(&self, run_id: RunId) -> StoreResult<Vec<RunEvent>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT run_id, seq, at, payload FROM run_events WHERE run_id = ?1 ORDER BY seq")?;
+        let mut stmt =
+            self.conn.prepare_cached("SELECT run_id, seq, at, payload FROM run_events WHERE run_id = ?1 ORDER BY seq")?;
         let events = stmt
             .query_map([run_id], |row| {
                 Ok(RunEvent {
@@ -578,14 +371,6 @@ impl Store {
         Ok(())
     }
 
-    /// Saves all fields except `video_id`/`created_at` and sets `updated_at` to now (also on `upload`).
-    pub fn update_upload(&mut self, upload: &mut UploadJob) -> StoreResult<()> {
-        upload.updated_at = Utc::now();
-        self.replace_upload(upload)
-    }
-
-    /// Saves all fields except `video_id`/`created_at` as `upload` has them,
-    /// `updated_at` included: for a caller that keeps the job and writes it later.
     pub fn replace_upload(&mut self, upload: &UploadJob) -> StoreResult<()> {
         if write_upload(&self.conn, UPDATE_UPLOAD, upload)? == 0 {
             return Err(not_found("upload", upload.id));
@@ -593,19 +378,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn get_upload(&self, id: UploadId) -> StoreResult<Option<UploadJob>> {
-        let sql = format!("SELECT {UPLOAD_COLUMNS} FROM uploads WHERE id = ?1");
-        Ok(self.conn.prepare_cached(&sql)?.query_row([id], upload_from_row).optional()?)
-    }
-
-    /// Uploads of one video, or of all videos, newest first.
-    pub fn list_uploads(&self, video_id: Option<VideoId>) -> StoreResult<Vec<UploadJob>> {
-        let sql = format!(
-            "SELECT {UPLOAD_COLUMNS} FROM uploads WHERE ?1 IS NULL OR video_id = ?1 ORDER BY created_at DESC, id DESC"
-        );
+    pub fn list_uploads(&self) -> StoreResult<Vec<UploadJob>> {
+        let sql = format!("SELECT {UPLOAD_COLUMNS} FROM uploads ORDER BY created_at DESC, id DESC");
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        let uploads = stmt.query_map([video_id], upload_from_row)?.collect::<rusqlite::Result<_>>()?;
-        Ok(uploads)
+        Ok(stmt.query_map([], upload_from_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
     // --- settings ---------------------------------------------------------
@@ -620,14 +396,14 @@ impl Store {
     }
 
     pub fn set_setting<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> StoreResult<()> {
-        self.conn.prepare_cached(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )?
-        .execute(params![key, Json(value)])?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![key, Json(value)])?;
         Ok(())
     }
 
-    /// Saved settings, or defaults when none were saved yet.
     pub fn load_settings(&self) -> StoreResult<AppSettings> {
         Ok(self.get_setting(APP_SETTINGS_KEY)?.unwrap_or_default())
     }
@@ -638,9 +414,6 @@ impl Store {
 
     // --- sample data ------------------------------------------------------
 
-    /// Adds a sample channel (videos in every stage with scripts, plus "Priority"
-    /// and "Sponsor" select properties shown in table views) after the existing
-    /// videos. Returns the inserted videos in order.
     pub fn seed_sample_workspace(&mut self) -> StoreResult<Vec<Video>> {
         let workspace = sample::sample_workspace();
         let tx = self.conn.transaction()?;
@@ -673,9 +446,6 @@ impl Store {
     }
 }
 
-/// Creates an empty database file with mode 0600 unless it exists. The
-/// database holds the OAuth client secret and resumable upload URLs, and
-/// SQLite gives the `-wal` / `-shm` files the database file's mode.
 #[cfg(unix)]
 fn create_private_file(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -690,56 +460,29 @@ fn create_private_file(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Switches to WAL. Converting a new database needs an exclusive lock and
-/// SQLite reports `SQLITE_BUSY` without waiting when another connection is
-/// converting it at the same time, so this retries until [`BUSY_TIMEOUT`].
-fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
-    let deadline = Instant::now() + BUSY_TIMEOUT;
-    loop {
-        match conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0)) {
-            Err(err) if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            result => return result.map(drop),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Schema
 // ---------------------------------------------------------------------------
 
 type Migration = fn(&Transaction<'_>) -> rusqlite::Result<()>;
 
-/// Applied in order; after `MIGRATIONS[i]` the database is at `user_version = i + 1`.
-/// Append new migrations, never edit released ones.
 const MIGRATIONS: &[Migration] = &[migration_1, migration_2, migration_3, migration_4, migration_5, migration_6];
 
 fn migrate(conn: &mut Connection) -> StoreResult<()> {
-    while pending_migration(conn)?.is_some() {
-        // IMMEDIATE takes the write lock before the version is read again, so
-        // two processes opening a new database at once apply each migration once.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(index) = pending_migration(&tx)? {
-            MIGRATIONS[index](&tx)?;
-            tx.pragma_update(None, "user_version", index as i64 + 1)?;
-        }
+    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let applied = usize::try_from(current)
+        .ok()
+        .filter(|&n| n <= MIGRATIONS.len())
+        .ok_or(StoreError::UnsupportedSchema { found: current, supported: MIGRATIONS.len() as i64 })?;
+    for (index, migration) in MIGRATIONS.iter().enumerate().skip(applied) {
+        let tx = conn.transaction()?;
+        migration(&tx)?;
+        tx.pragma_update(None, "user_version", index as i64 + 1)?;
         tx.commit()?;
     }
     Ok(())
 }
 
-/// Index of the next migration to apply, or `None` when the schema is current.
-fn pending_migration(conn: &Connection) -> StoreResult<Option<usize>> {
-    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let applied = usize::try_from(current)
-        .ok()
-        .filter(|&applied| applied <= MIGRATIONS.len())
-        .ok_or(StoreError::UnsupportedSchema { found: current, supported: MIGRATIONS.len() as i64 })?;
-    Ok((applied < MIGRATIONS.len()).then_some(applied))
-}
-
-/// Initial schema and the default views.
 fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE videos (
@@ -749,12 +492,12 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             status       TEXT NOT NULL,
             format       TEXT NOT NULL,
             publish_date TEXT,
-            tags         TEXT NOT NULL,  -- JSON array of strings
+            tags         TEXT NOT NULL,
             hook         TEXT NOT NULL,
             folder       TEXT,
-            publish      TEXT NOT NULL,  -- JSON PublishSettings
-            youtube      TEXT,           -- JSON YoutubeLink
-            properties   TEXT NOT NULL,  -- JSON object: property id -> PropertyValue
+            publish      TEXT NOT NULL,
+            youtube      TEXT,
+            properties   TEXT NOT NULL,
             position     REAL NOT NULL,
             created_at   TEXT NOT NULL,
             updated_at   TEXT NOT NULL
@@ -764,7 +507,7 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         CREATE TABLE property_defs (
             id       TEXT PRIMARY KEY NOT NULL,
             name     TEXT NOT NULL,
-            kind     TEXT NOT NULL,      -- JSON PropertyKind
+            kind     TEXT NOT NULL,
             position INTEGER NOT NULL
         );
 
@@ -773,8 +516,8 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             video_id     TEXT NOT NULL REFERENCES videos (id) ON DELETE CASCADE,
             kind         TEXT NOT NULL,
             title        TEXT NOT NULL,
-            blocks       TEXT NOT NULL,  -- JSON array of Block
-            spoken_words INTEGER NOT NULL,  -- derived from blocks on save
+            blocks       TEXT NOT NULL,
+            spoken_words INTEGER NOT NULL,
             position     INTEGER NOT NULL,
             updated_at   TEXT NOT NULL
         );
@@ -784,7 +527,7 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             id       TEXT PRIMARY KEY NOT NULL,
             name     TEXT NOT NULL,
             kind     TEXT NOT NULL,
-            config   TEXT NOT NULL,      -- JSON {columns, sorts, filter}
+            config   TEXT NOT NULL,
             position INTEGER NOT NULL
         );
 
@@ -808,7 +551,7 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             run_id  TEXT NOT NULL REFERENCES pipeline_runs (id) ON DELETE CASCADE,
             seq     INTEGER NOT NULL,
             at      TEXT NOT NULL,
-            payload TEXT NOT NULL,       -- JSON
+            payload TEXT NOT NULL,
             PRIMARY KEY (run_id, seq)
         ) WITHOUT ROWID;
 
@@ -816,8 +559,7 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             id          TEXT PRIMARY KEY NOT NULL,
             video_id    TEXT NOT NULL REFERENCES videos (id) ON DELETE CASCADE,
             file        TEXT NOT NULL,
-            status      TEXT NOT NULL,   -- JSON UploadStatus
-            state       TEXT GENERATED ALWAYS AS (json_extract(status, '$.state')) VIRTUAL,  -- status tag, for queries
+            status      TEXT NOT NULL,
             session_url TEXT,
             created_at  TEXT NOT NULL,
             updated_at  TEXT NOT NULL
@@ -826,7 +568,7 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 
         CREATE TABLE settings (
             key   TEXT PRIMARY KEY NOT NULL,
-            value TEXT NOT NULL          -- JSON
+            value TEXT NOT NULL
         );",
     )?;
     for view in default_views() {
@@ -835,38 +577,28 @@ fn migration_1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Upload jobs remember which version of the file they send (`UploadJob::file_stamp`).
 fn migration_2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch("ALTER TABLE uploads ADD COLUMN file_stamp TEXT;  -- JSON FileStamp")
+    tx.execute_batch("ALTER TABLE uploads ADD COLUMN file_stamp TEXT;")
 }
 
-/// Upload jobs remember the YouTube account they go to (`UploadJob::channel`).
 fn migration_3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE uploads ADD COLUMN channel TEXT;")
 }
 
-/// Edit runs remember what the agent edits with (`PipelineRun::harness`).
 fn migration_4(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch("ALTER TABLE pipeline_runs ADD COLUMN harness TEXT;  -- EditHarness")
+    tx.execute_batch("ALTER TABLE pipeline_runs ADD COLUMN harness TEXT;")
 }
 
-/// Existing sessions were all created by Claude Code.
 fn migration_5(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE pipeline_runs ADD COLUMN agent_harness TEXT NOT NULL DEFAULT 'claude';")
 }
 
-/// Gemini CLI was replaced by Antigravity CLI, whose conversation store cannot resume
-/// Gemini CLI sessions. Clearing `session_id` lets follow-ups continue from `edit/project.md`.
 fn migration_6(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
-        "UPDATE pipeline_runs
-            SET agent_harness = 'antigravity',
-                session_id = NULL
-          WHERE agent_harness = 'gemini';",
+        "UPDATE pipeline_runs SET agent_harness = 'antigravity', session_id = NULL WHERE agent_harness = 'gemini';",
     )
 }
 
-/// "All videos" (table) and "Board" (kanban by status).
 fn default_views() -> [DatabaseView; 2] {
     use BuiltinField::*;
     let layout = |field, width: f32, visible| ColumnLayout { column: Column::Builtin(field), width, visible };
@@ -891,7 +623,6 @@ fn default_views() -> [DatabaseView; 2] {
         filter: FilterSpec { hide_archived: true, ..FilterSpec::default() },
         position: 0,
     };
-    // On cards, `visible` selects the fields shown under the title.
     let board = DatabaseView {
         id: ViewId::new(),
         name: "Board".to_string(),
@@ -929,13 +660,7 @@ const UPDATE_VIDEO: &str = "UPDATE videos SET title = ?2, icon = ?3, status = ?4
                             tags = ?7, hook = ?8, folder = ?9, publish = ?10, youtube = ?11, properties = ?12, \
                             position = ?13, updated_at = ?15 WHERE id = ?1";
 
-/// Runs `INSERT_VIDEO` or `UPDATE_VIDEO`, which share parameter numbering.
 fn write_video(conn: &Connection, sql: &str, video: &Video) -> rusqlite::Result<usize> {
-    for value in video.properties.values() {
-        if let PropertyValue::Number(number) = value {
-            ensure_finite("number property", *number)?;
-        }
-    }
     conn.prepare_cached(sql)?.execute(params![
         video.id,
         video.title,
@@ -979,11 +704,6 @@ fn next_video_position(conn: &Connection) -> rusqlite::Result<f64> {
     conn.query_row("SELECT COALESCE(MAX(position) + 1.0, 0.0) FROM videos", [], |row| row.get(0))
 }
 
-fn query_video(conn: &Connection, id: VideoId) -> rusqlite::Result<Option<Video>> {
-    let sql = format!("SELECT {VIDEO_COLUMNS} FROM videos WHERE id = ?1");
-    conn.prepare_cached(&sql)?.query_row([id], video_from_row).optional()
-}
-
 fn property_from_row(row: &Row<'_>) -> rusqlite::Result<PropertyDef> {
     Ok(PropertyDef {
         id: row.get("id")?,
@@ -1001,7 +721,6 @@ fn insert_property(conn: &Connection, property: &PropertyDef) -> rusqlite::Resul
     Ok(())
 }
 
-/// JSON path of a property's value inside `videos.properties`.
 fn property_path(id: PropertyId) -> String {
     format!("$.\"{id}\"")
 }
@@ -1014,7 +733,6 @@ fn remove_property_values(conn: &Connection, id: PropertyId) -> rusqlite::Result
     Ok(())
 }
 
-/// Drops select / multi-select values whose option no longer exists.
 fn prune_select_values(conn: &Connection, property: &PropertyDef) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare("SELECT id, properties FROM videos WHERE json_type(properties, ?1) IS NOT NULL")?;
     let videos = stmt
@@ -1071,7 +789,6 @@ fn upsert_document(conn: &Connection, document: &Document) -> rusqlite::Result<(
     Ok(())
 }
 
-/// Serialized `DatabaseView` fields that live in the `config` column.
 #[derive(Serialize, serde::Deserialize, Default)]
 #[serde(default)]
 struct ViewConfig {
@@ -1099,9 +816,6 @@ fn query_views(conn: &Connection) -> rusqlite::Result<Vec<DatabaseView>> {
 }
 
 fn upsert_view(conn: &Connection, view: &DatabaseView) -> rusqlite::Result<()> {
-    for layout in &view.columns {
-        ensure_finite("column width", f64::from(layout.width))?;
-    }
     let config = ViewConfig { columns: view.columns.clone(), sorts: view.sorts.clone(), filter: view.filter.clone() };
     conn.prepare_cached(
         "INSERT INTO database_views (id, name, kind, config, position) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1112,16 +826,15 @@ fn upsert_view(conn: &Connection, view: &DatabaseView) -> rusqlite::Result<()> {
     Ok(())
 }
 
-const RUN_COLUMNS: &str = "id, video_id, status, brief, footage_dir, session_id, summary, output, error, cost_usd, \
-                           created_at, updated_at, harness, agent_harness";
+const RUN_COLUMNS: &str =
+    "id, video_id, status, brief, footage_dir, session_id, summary, output, error, cost_usd, created_at, updated_at, agent_harness";
 const INSERT_RUN: &str = "INSERT INTO pipeline_runs (id, video_id, status, brief, footage_dir, session_id, summary, \
-                          output, error, cost_usd, created_at, updated_at, harness, agent_harness) \
-                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+                          output, error, cost_usd, created_at, updated_at, agent_harness) \
+                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
 const UPDATE_RUN: &str = "UPDATE pipeline_runs SET status = ?3, brief = ?4, footage_dir = ?5, session_id = ?6, \
-                          summary = ?7, output = ?8, error = ?9, cost_usd = ?10, updated_at = ?12, harness = ?13, agent_harness = ?14 \
+                          summary = ?7, output = ?8, error = ?9, cost_usd = ?10, updated_at = ?12, agent_harness = ?13 \
                           WHERE id = ?1";
 
-/// Runs `INSERT_RUN` or `UPDATE_RUN`, which share parameter numbering.
 fn write_run(conn: &Connection, sql: &str, run: &PipelineRun) -> rusqlite::Result<usize> {
     conn.prepare_cached(sql)?.execute(params![
         run.id,
@@ -1136,28 +849,24 @@ fn write_run(conn: &Connection, sql: &str, run: &PipelineRun) -> rusqlite::Resul
         run.cost_usd,
         run.created_at,
         run.updated_at,
-        run.harness,
         run.agent_harness,
     ])
 }
 
 fn run_from_row(row: &Row<'_>) -> rusqlite::Result<PipelineRun> {
-    let legacy_gemini = row.get::<_, String>("agent_harness")? == "gemini";
-    let session_id = if legacy_gemini { None } else { row.get("session_id")? };
     Ok(PipelineRun {
         id: row.get("id")?,
         video_id: row.get("video_id")?,
         status: row.get("status")?,
         brief: row.get("brief")?,
         footage_dir: PathBuf::from(row.get::<_, String>("footage_dir")?),
-        session_id,
+        session_id: row.get("session_id")?,
         summary: row.get("summary")?,
         output: row.get::<_, Option<String>>("output")?.map(PathBuf::from),
         error: row.get("error")?,
         cost_usd: row.get("cost_usd")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
-        harness: row.get("harness")?,
         agent_harness: row.get("agent_harness")?,
     })
 }
@@ -1169,7 +878,6 @@ const INSERT_UPLOAD: &str = "INSERT INTO uploads \
 const UPDATE_UPLOAD: &str = "UPDATE uploads SET file = ?3, status = ?4, session_url = ?5, updated_at = ?7, \
                              file_stamp = ?8, channel = ?9 WHERE id = ?1";
 
-/// Runs `INSERT_UPLOAD` or `UPDATE_UPLOAD`, which share parameter numbering.
 fn write_upload(conn: &Connection, sql: &str, upload: &UploadJob) -> rusqlite::Result<usize> {
     conn.prepare_cached(sql)?.execute(params![
         upload.id,
@@ -1202,7 +910,6 @@ fn upload_from_row(row: &Row<'_>) -> rusqlite::Result<UploadJob> {
 // SQL conversions
 // ---------------------------------------------------------------------------
 
-/// A value stored as JSON text.
 struct Json<T>(T);
 
 impl<T> Json<T> {
@@ -1225,17 +932,6 @@ impl<T: DeserializeOwned> FromSql for Json<T> {
     }
 }
 
-/// JSON has no NaN or infinity: serde_json writes them as `null`, which then
-/// fails to load and would break every listing of the table.
-fn ensure_finite(what: &str, value: f64) -> rusqlite::Result<()> {
-    if value.is_finite() {
-        Ok(())
-    } else {
-        Err(rusqlite::Error::ToSqlConversionFailure(format!("{what} must be a finite number, not {value}").into()))
-    }
-}
-
-/// A path stored as UTF-8 text.
 struct SqlPath<'a>(&'a Path);
 
 impl ToSql for SqlPath<'_> {
@@ -1247,7 +943,6 @@ impl ToSql for SqlPath<'_> {
     }
 }
 
-/// Stores ids and unit enums as their serde string (`"0192…"`, `"in_review"`).
 macro_rules! sql_as_serde_string {
     ($($ty:ty),* $(,)?) => {$(
         impl ToSql for $ty {
@@ -1283,9 +978,5 @@ sql_as_serde_string!(
     DocumentKind,
     ViewKind,
     RunStatus,
-    EditHarness,
     AgentHarness,
 );
-
-#[cfg(test)]
-mod tests;

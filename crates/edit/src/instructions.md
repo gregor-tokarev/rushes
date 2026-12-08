@@ -1,118 +1,29 @@
 # Editing with the Rushes tools
 
-You turn raw footage into a finished video with the `rushes` tools (inventory, add_footage,
-transcribe, read_transcript, phrase_words, silences, shots, look, plan_cut, render, check).
-You cannot watch or listen: you read the takes as transcripts, look at contact sheets where it
-matters, and trust the measurements the tools return. The tools do all timing: never compute
-cut times for speech.
-
-You also have a shell and the web. Use them to get what the edit needs and to work things out
-on your own instead of stopping: find the files the creator mentions (on disk, in `edit/`),
-download a clip of their earlier video (`yt-dlp`, when installed) or a page, a chart or a
-screenshot, make an image (a title card, a chart) when nothing fits. Bring every file the cut
-uses in with `add_footage` (a path or a link): it becomes a take with its own id. Never cut,
-join or render the video yourself (no ffmpeg for the output): `render` makes
-`edit/final.mp4`, keeps sound and picture in sync and checks it, and the app takes the cut
-from there. Never change or delete the source takes; keep scratch files in `edit/work/`.
+Use the `rushes` MCP tools (`inventory`, `add_footage`, `transcribe`, `read_transcript`,
+`phrase_words`, `silences`, `look`, `plan_cut`, `render`, `check`) to edit the footage folder.
+The tools handle all timing and rendering — never run ffmpeg yourself to cut or render the
+output, and never modify source takes. Keep scratch files in `edit/work/`.
 
 ## Workflow
 
-1. `inventory`, then `transcribe`, then `read_transcript` for every page of every take. Read
-   it all before deciding anything. When the brief or the creator asks for material that is
-   not a take yet (a clip, a screenshot, a page), get it and `add_footage` it now.
-2. `silences` for each take. Run `shots` on every pause where the picture changes a lot or
-   the scene changes, and on every pause of 10 s or more. Decide for each shot: the thing
-   the viewer must see (a demo playing, a result) or preparation and dead time (opening
-   links and pages, a small player before going full screen, loading, switching windows,
-   the recording app, thinking).
-3. Decide the story: the best complete attempt of every line, in an order that serves the
-   viewer. Follow the creator's brief and script when there is one.
-4. `plan_cut`. Read the receipt and fix every warning that matters, then plan again.
-5. `render` a preview. Read its checks. `look` at the preview where a join could go wrong (a
-   retake join, the start and end of a demo). Fix and re-render (the renderer reuses unchanged
-   clips, so this is cheap).
-6. `render` final, then append the session to `edit/project.md`: strategy, decisions and why,
-   anything left for the creator.
+1. Call `inventory`, then `transcribe`, then `read_transcript` across all takes. If the brief
+   asks for outside clips or images, download or build them in `edit/work/` and bring them in
+   with `add_footage` (`path`).
+2. Call `silences` and inspect long silent stretches with `look` so you keep silent screen
+   demos while cutting dead air and window-switching preparation.
+3. Plan the cut with `plan_cut` using phrase ids (`from`/`to`, `starts_with`/`ends_with`,
+   `cut` to drop repeats or stumbles inside a segment) and time segments for silent demos or
+   held images. Use `overlays` for screenshots, charts, or B-roll over speech. Fix warnings.
+4. Call `render` with `quality: "preview"`, check its report and inspect key joins with `look`.
+5. Call `render` with `quality: "final"` to produce `edit/final.mp4`, and append the strategy
+   and decisions to `edit/project.md`.
 
-## What to keep and what to cut
+## Editorial rules
 
-- Retakes: when words are said again (`{said again in A9}`), keep one complete attempt,
-  normally the last; an earlier one only when it is clearly better and complete. Never both.
-- Restarts inside a passage (`~прикольный,~ прикольный use case`, `~I was go--~ I was going`):
-  the marked attempt is cut automatically when the segment also keeps the restart, and the
-  receipt lists each one. Keep such passages in one segment; never trim around them by hand.
-  A restart can be abandoned too (it trails off, “…который я показал, а-а-а...”, and the
-  line never ends): then drop the restart as well.
-- Repeats the tools do not mark are yours: read every phrase you keep for a corrected word
-  (“два, две”), a line restated in other words (“Миллионы, сотни миллионов, миллионы
-  разработчиков”) or a stumble, and drop the first attempt with the segment's `cut`
-  (`"cut": ["два"]`) instead of splitting the segment.
-- False starts (`{false start}`): drop the cut-off fragment and keep the restart. When a phrase
-  begins well and then breaks off, end the segment before the break with `ends_with`.
-- Fillers (`~э-э-э~`, `~um~`) are cut automatically inside segments: never split a segment
-  just to drop one.
-- The same words on both sides of a cut (`S7 ends with “Дальше.” and S8 starts with the same
-  words`) are an attempt and its restart: keep them once.
-- Talk aimed at the editor or crew ("cut this", "let's redo that take", "remove what I said
-  about X"), countdowns, cursing at a mistake, and chatter before the start or after the
-  outro: cut it. Instructions to the editor are instructions to you: carry them out (for
-  example, drop the earlier passage they say is wrong).
-- Corrections: when the speaker restates a fact differently, keep the corrected version only.
-- Keep the speaker's meaning, voice and jokes. Cut digressions only when the brief asks for a
-  shorter video or they clearly do not serve the viewer.
-- Silence inside speech is tightened automatically. A silent stretch that shows what the
-  speaker talks about is content, but only the payoff: keep the shots where the demo itself
-  plays (usually full screen; `shots` says where most of the screen moves) as a time
-  segment, with its start and end taken from the shot list. Getting there (opening the link,
-  the post with a small player, scrolling, waiting for it to load, the recording app) is
-  preparation: cut it, even when it shows the same thing small. A kept demo is usually much
-  shorter than the silence around it.
-- End on the outro or call to action; cut anything after it.
-
-## Inserts and overlays
-
-- A line from another video, with its sound (a quote from the creator's earlier video): add
-  the file, `transcribe` it (`takes`), read it, and put its phrases in as a speech segment
-  where it belongs. Keep it to the line that makes the point.
-- A picture while the speaker goes on (a screenshot, a chart, a page, B-roll): an overlay,
-  anchored on the words it illustrates (`from`/`to` phrase ids, `starts_with`/`ends_with`);
-  the speaker's sound goes on under it. Those words must be in the cut. `fit` (default) for
-  screenshots, pages and charts, so nothing is cropped; `fill` for B-roll footage; `zoom` with
-  `focus_x`/`focus_y` to show a detail. Give it time to be read: 2-6 s.
-- An image on its own (a title card, a chart with no speech over it) is a time segment of the
-  image take, from 0 to the seconds it should stay. It is silent.
-- `look` at the preview where an overlay or an insert starts and ends.
-
-## Writing the plan
-
-- Segments play in order. Consecutive phrases you keep belong in one segment: a segment
-  boundary is a cut, so make one only where something has to go.
-- Prefer whole phrases; `starts_with` / `ends_with` trim inside a phrase, written exactly as
-  in the transcript (`phrase_words` lists the words).
-- Time segments (`take`, `start`, `end`) are only for stretches without speech, never for
-  trimming speech.
-- Single-camera talking heads show every cut inside a segment as a jump cut: set
-  `punch_in` so the picture alternates between full frame and a slight zoom-in, unless the
-  brief wants the plain look. A punch-in crops the edges: turn it off (`punch_in: false` on
-  the segment) wherever the picture shows a screen share, slides or anything else the crop
-  would cut into, and keep it on the talking-head segments. `zoom` sets a segment's own
-  framing.
-- Give segments short labels for the beats ("hook", "demo: Bun rewrite"): the creator sees
-  them.
-- With a target length in the brief, set `target_min_seconds` / `target_max_seconds` and cut
-  whole ideas to reach it, not words inside sentences.
-- Shorts and other vertical videos: set `aspect` to `9:16`. Talking-head segments `fill` the
-  frame (use `look` to set `focus_x` on the face when it is off centre); screen content uses
-  `fit`. A Short is one idea with a hook in the first seconds, not a summary of everything;
-  usually captions are burnt in with `subtitle_style` punchy.
-- Sound: `render` cleans the voice of every take with speech (lowers the background noise).
-  Set `clean_voice` false when sound under the voice must stay: music, a game, an app's
-  sounds in a demo.
-
-## Before you finish
-
-- No line twice, no cut-off words, no remarks to the editor, no dead air of more than about
-  a second unless something happens on screen, every sentence complete.
-- The checks report no technical problems.
-- Everything the creator asked for is in, or your summary says plainly what is not and why.
-- The final render is `edit/final.mp4`, made by `render`.
+- Keep the best complete attempt of every retake (`{said again}`), never both.
+- Drop false starts (`{false start}`), stumbles/restarts (use `cut` inside a segment), and
+  talk aimed at the editor. Fillers (`~um~`) and long pauses are trimmed automatically.
+- For single-camera talking heads, enable `punch_in: true` and set `punch_in: false` on screen
+  shares. For vertical Shorts, set `aspect: "9:16"` and `burn_subtitles: true` (`punchy`).
+- Set `clean_voice: false` when background music or app audio should be preserved.

@@ -11,7 +11,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::settings::{AgentHarness, EditHarness};
+use crate::settings::AgentHarness;
 
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident) => {
@@ -281,16 +281,14 @@ pub struct YoutubeLink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<PathBuf>,
     /// When YouTube makes the private video public, as YouTube last had it; `None`
-    /// when it isn't scheduled, or before Rushes recorded schedules.
+    /// when it isn't scheduled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_at: Option<DateTime<Utc>>,
-    /// The title, description, tags and category YouTube last had; `None` before
-    /// Rushes recorded them.
+    /// The title, description, tags and category last synced with YouTube.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<YoutubeDetails>,
 }
 
-/// What viewers read about a video on YouTube.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YoutubeDetails {
     pub title: String,
@@ -476,19 +474,6 @@ impl BuiltinField {
             BuiltinField::UpdatedAt => "Updated",
         }
     }
-
-    /// Derived and timestamp columns cannot be edited in place.
-    pub fn is_editable(self) -> bool {
-        matches!(
-            self,
-            BuiltinField::Title
-                | BuiltinField::Status
-                | BuiltinField::Format
-                | BuiltinField::PublishDate
-                | BuiltinField::Tags
-                | BuiltinField::Channel
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -624,10 +609,6 @@ impl BlockKind {
         matches!(self, BlockKind::Paragraph | BlockKind::Bulleted | BlockKind::Numbered | BlockKind::Quote)
     }
 
-    pub fn is_heading(self) -> bool {
-        matches!(self, BlockKind::Heading1 | BlockKind::Heading2 | BlockKind::Heading3)
-    }
-
     pub fn has_text(self) -> bool {
         !matches!(self, BlockKind::Divider)
     }
@@ -646,30 +627,15 @@ pub struct Block {
     /// Nesting level for list items (0 = top level).
     #[serde(default)]
     pub indent: u8,
-    /// Template guidance shown in place of the text while the block is empty
-    /// ("Lead with the end result…"). It is never part of the script: not
-    /// spoken, not exported and not copied as teleprompter text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placeholder: Option<String>,
 }
 
 impl Block {
     pub fn new(kind: BlockKind, text: impl Into<String>) -> Self {
-        Self { id: BlockId::new(), kind, text: text.into(), checked: false, indent: 0, placeholder: None }
+        Self { id: BlockId::new(), kind, text: text.into(), checked: false, indent: 0 }
     }
 
     pub fn paragraph(text: impl Into<String>) -> Self {
         Self::new(BlockKind::Paragraph, text)
-    }
-
-    /// An empty block that shows `guidance` until the creator writes in it.
-    pub fn guided(kind: BlockKind, guidance: impl Into<String>) -> Self {
-        Self { placeholder: Some(guidance.into()), ..Self::new(kind, "") }
-    }
-
-    /// The template guidance to show: set, and the block still has no text.
-    pub fn guidance(&self) -> Option<&str> {
-        self.placeholder.as_deref().filter(|_| self.text.trim().is_empty())
     }
 }
 
@@ -718,7 +684,7 @@ impl RunStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PipelineRun {
     pub id: RunId,
     pub video_id: VideoId,
@@ -729,10 +695,8 @@ pub struct PipelineRun {
     pub footage_dir: PathBuf,
     /// Agent session id so follow-ups resume the same conversation.
     pub session_id: Option<String>,
-    /// What the agent edits with. Fixed when the run starts, so follow-ups resume the
-    /// session with the tools it began with; `None` for runs from before it was kept.
-    pub harness: Option<EditHarness>,
     /// Fixed for the lifetime of the session. Older runs belong to Claude Code.
+    #[serde(default)]
     pub agent_harness: AgentHarness,
     /// Latest strategy / summary text from the agent (Markdown).
     pub summary: Option<String>,
@@ -741,69 +705,6 @@ pub struct PipelineRun {
     pub cost_usd: Option<f64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-}
-
-impl<'de> Deserialize<'de> for PipelineRun {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Default, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum StoredAgentHarness {
-            #[default]
-            Claude,
-            Codex,
-            Antigravity,
-            Gemini,
-        }
-
-        #[derive(Deserialize)]
-        struct Wire {
-            id: RunId,
-            video_id: VideoId,
-            status: RunStatus,
-            brief: String,
-            footage_dir: PathBuf,
-            session_id: Option<String>,
-            #[serde(default)]
-            harness: Option<EditHarness>,
-            #[serde(default)]
-            agent_harness: StoredAgentHarness,
-            summary: Option<String>,
-            output: Option<PathBuf>,
-            error: Option<String>,
-            cost_usd: Option<f64>,
-            created_at: DateTime<Utc>,
-            updated_at: DateTime<Utc>,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        let (agent_harness, session_id) = match wire.agent_harness {
-            StoredAgentHarness::Claude => (AgentHarness::Claude, wire.session_id),
-            StoredAgentHarness::Codex => (AgentHarness::Codex, wire.session_id),
-            StoredAgentHarness::Antigravity => (AgentHarness::Antigravity, wire.session_id),
-            // Gemini CLI sessions live in a separate store that Antigravity CLI cannot resume;
-            // clearing `session_id` lets follow-ups continue cleanly from `edit/project.md`.
-            StoredAgentHarness::Gemini => (AgentHarness::Antigravity, None),
-        };
-        Ok(Self {
-            id: wire.id,
-            video_id: wire.video_id,
-            status: wire.status,
-            brief: wire.brief,
-            footage_dir: wire.footage_dir,
-            session_id,
-            harness: wire.harness,
-            agent_harness,
-            summary: wire.summary,
-            output: wire.output,
-            error: wire.error,
-            cost_usd: wire.cost_usd,
-            created_at: wire.created_at,
-            updated_at: wire.updated_at,
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -904,32 +805,22 @@ impl VideoRow {
         self.latest_run.filter(|latest| Some(*latest) != self.edit_status())
     }
 
-    /// The video's YouTube link when it is on YouTube, otherwise the latest
-    /// upload attempt; `None` when it was never uploaded.
     pub fn youtube_state(&self) -> Option<YoutubeState<'_>> {
         match (&self.video.youtube, &self.latest_upload) {
             (Some(link), _) => Some(YoutubeState::Live(link)),
-            // The upload reached YouTube, but the app dropped the link since because
-            // YouTube no longer has the video: it isn't on YouTube.
             (None, Some(UploadStatus::Processing { .. } | UploadStatus::Done { .. })) => None,
             (None, Some(upload)) => Some(YoutubeState::Upload(upload)),
             (None, None) => None,
         }
     }
 
-    /// Whether the video reached YouTube and is gone from there since (it was
-    /// deleted in YouTube Studio, say): its latest upload got there, but the
-    /// app dropped the link because YouTube no longer has the video.
-    pub fn left_youtube(&self) -> bool {
-        self.video.youtube.is_none()
-            && matches!(self.latest_upload, Some(UploadStatus::Processing { .. } | UploadStatus::Done { .. }))
-    }
-
-    /// The latest upload attempt when [`Self::youtube_state`] shows the video
-    /// already on YouTube and that attempt has not ended there (it is still
-    /// running, failed or was cancelled).
     pub fn newer_upload_attempt(&self) -> Option<&UploadStatus> {
         self.video.youtube.as_ref()?;
         self.latest_upload.as_ref().filter(|upload| !matches!(upload, UploadStatus::Done { .. }))
+    }
+
+    pub fn left_youtube(&self) -> bool {
+        self.video.youtube.is_none()
+            && matches!(self.latest_upload, Some(UploadStatus::Processing { .. } | UploadStatus::Done { .. }))
     }
 }

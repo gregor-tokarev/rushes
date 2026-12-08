@@ -6,59 +6,32 @@
 
 <p align="center">A desktop production home for YouTube creators: plan videos, write scripts, edit with AI and upload.</p>
 
-<p align="center">
-  <a href="docs/youtube.md#connecting-a-real-youtube-account">Connect YouTube</a>
-  ·
-  <a href="docs/pipeline.md#requirements">Set up AI editing</a>
-  ·
-  <a href="docs/ARCHITECTURE.md">Architecture</a>
-</p>
-
 - **Plan** every video in a Notion-style database, as a table or a board.
-- **Write** scripts in rich documents with B-roll and on-screen cues, word count and runtime.
-  Mark the ideas you'd rather say in your own words as talking points instead of scripting
-  every line.
-- **Edit with AI**: hand your raw takes and script to the built-in AI editor. It drops
-  retakes, false starts, fillers and dead air, keeps the screen demos viewers need to see, and
-  shows you its plan before it cuts. Ask for changes in plain words: it can bring in a clip
-  from your older video or a screenshot and show it over what you say. Long-form videos or
-  vertical Shorts with captions.
-- **Publish** with AI help: have the agent write the title, description and tags from your
-  script and what you actually said on camera, and chat with Codex about your thumbnail.
-  It remembers the chat, so you can ask for a change to one it drew, a few more ideas, or
-  which one works best.
-- **Upload** to your YouTube channels from the video's page, with resumable uploads. Connect
-  several accounts and pick, per video, the channel it goes to.
+- **Write** scripts in rich documents with talking points, B-roll and on-screen cues, word count and runtime.
+- **Edit with AI**: hand your raw takes and script to the built-in AI editor. It drops retakes, false starts, fillers and dead air, keeps screen demos, and shows you its plan before rendering. Supports long-form videos and vertical Shorts with captions.
+- **Publish** with AI help: generate title, description and tags from your script and transcript, and chat with Codex to draw thumbnails.
+- **Upload** to your YouTube channels from the video's page, with resumable uploads and multiple accounts.
 
-Everything stays on your computer: one local database and a folder per video.
+Everything stays on your computer: one local SQLite database and a folder per video.
 
 ## Download
 
 Get the latest build from the repository's Releases page:
 
-- **macOS** (Apple silicon and Intel): open `Rushes-….dmg` and drag Rushes to
-  Applications. The app isn't notarized yet, so the first time, right-click it, choose
-  **Open**, and confirm.
-- **Linux** (x86_64): make `Rushes-….AppImage` executable and run it. Or unpack
-  `rushes-…-linux-x86_64.tar.gz` into `~/.local` to get Rushes in your app menu:
-  `tar -xzf rushes-…-linux-x86_64.tar.gz -C ~/.local --strip-components=1`.
+- **macOS** (Apple silicon and Intel): open `Rushes-….dmg` and drag Rushes to Applications. On first launch, right-click it and choose **Open**.
+- **Linux** (x86_64): make `Rushes-….AppImage` executable and run it, or unpack `rushes-…-linux-x86_64.tar.gz` into `~/.local` with `tar -xzf rushes-…-linux-x86_64.tar.gz -C ~/.local --strip-components=1`.
 
-Rushes keeps itself up to date: new versions download in the background and start the
-next time you open it, or right away with **Restart to update**.
+Rushes checks for GitHub releases and updates itself in the background.
 
-Rushes used to be called VideoCRM. A VideoCRM install updates itself to Rushes and keeps
-your videos, scripts, settings and YouTube sign-ins; footage stays in its folder. The
-`VideoCRM-…` files on the Releases page are only for that update.
+## Setup
 
-AI editing also needs [Claude Code](https://claude.com/claude-code), ffmpeg and an
-[ElevenLabs](https://elevenlabs.io) API key for transcription; the app checks for them and
-says what's missing. Thumbnails need the [Codex CLI](https://github.com/openai/codex),
-signed in.
+- **AI editing** needs Claude Code, Codex, or Antigravity CLI, plus `ffmpeg`/`ffprobe` and an [ElevenLabs](https://elevenlabs.io) API key for transcription (configured in **Settings → AI editing**).
+- **Thumbnails** need the [Codex CLI](https://github.com/openai/codex), signed in.
+- **YouTube uploads** need your own free Google Cloud Desktop OAuth client with the YouTube Data API v3 enabled; paste the client ID and secret in **Settings → YouTube**.
 
 ## Build from source
 
-Install Rust. On Linux, also install a C/C++ toolchain, CMake, `pkg-config`, and the
-development libraries for Fontconfig, FreeType, X11, Wayland and xkbcommon.
+Install Rust. On Linux, also install a C/C++ toolchain, CMake, `pkg-config`, and the development libraries for Fontconfig, FreeType, X11, Wayland and xkbcommon.
 
 ```sh
 cargo run --release

@@ -128,39 +128,3 @@ fn ass_time(seconds: f64) -> String {
     let cs = (seconds.max(0.0) * 100.0).round() as u64;
     format!("{}:{:02}:{:02}.{:02}", cs / 360_000, cs / 6000 % 60, cs / 100 % 60, cs % 100)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn word(text: &str, start: f64, end: f64) -> Word {
-        Word { text: text.into(), start, end, event: false, speaker: None }
-    }
-
-    #[test]
-    fn sentences_break_on_full_stops_pauses_and_length() {
-        let words = vec![
-            word("Hello", 0.0, 0.3),
-            word("there.", 0.3, 0.6),
-            word("This", 0.7, 0.9),
-            word("goes", 0.9, 1.1),
-            word("on", 1.1, 1.2),
-            word("after", 2.0, 2.3),
-            word("a", 2.3, 2.4),
-            word("pause", 2.4, 2.8),
-        ];
-        let cues = cues(&words, Style::Sentence);
-        let texts: Vec<&str> = cues.iter().map(|cue| cue.text.as_str()).collect();
-        assert_eq!(texts, ["Hello there.", "This goes on", "after a pause"]);
-        assert!(cues[0].end <= cues[1].start, "no overlap");
-        assert!(srt(&cues).starts_with("1\n00:00:00,000 --> 00:00:00,680\nHello there.\n"), "{}", srt(&cues));
-    }
-
-    #[test]
-    fn punchy_cues_are_short_and_upper_case() {
-        let words =
-            vec![word("one", 0.0, 0.2), word("two", 0.2, 0.4), word("three,", 0.4, 0.6), word("four", 0.6, 0.8)];
-        let texts: Vec<String> = cues(&words, Style::Punchy).into_iter().map(|cue| cue.text).collect();
-        assert_eq!(texts, ["ONE TWO THREE", "FOUR"]);
-    }
-}

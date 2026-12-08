@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use super::KeyboardFocus as _;
@@ -67,7 +67,6 @@ impl RenderOnce for ChoiceCard {
         let check = Icon::new(IconName::CircleCheck).small().text_color(theme.primary);
         v_flex()
             .id(self.id)
-            .test_support()
             .role(Role::RadioButton)
             .aria_label(self.title.clone())
             .aria_selected(self.selected)

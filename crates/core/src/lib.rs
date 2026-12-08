@@ -1,6 +1,5 @@
 //! Domain model, persistence and document logic for Rushes.
 
-mod blocks;
 pub mod document;
 pub mod input;
 pub mod media;

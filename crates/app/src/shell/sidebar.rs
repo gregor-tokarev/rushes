@@ -1,5 +1,4 @@
-//! The workspace sidebar: create and search, the saved database views,
-//! AI edits and uploads, recently opened videos, account and settings.
+//! The workspace sidebar: create and search, saved database views, AI edits, uploads, recent videos and settings.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -11,7 +10,7 @@ use gpui_kit::component::{ActiveTheme as _, Collapsible, Icon, Sizable as _, Sty
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use rushes_core::{RunStatus, UploadStatus, VideoId, ViewKind};
 
@@ -19,15 +18,11 @@ use super::elements::shortcut_hint;
 use super::{NewVideo, OpenCommandPalette, Workspace};
 use crate::route::{Route, SettingsSection, VideoTab};
 use crate::state::AppState;
-use crate::ui::PageIcon;
 use crate::ui::contrast::warning_badge;
-use crate::ui::zoom::zoomed;
+use crate::ui::{PageIcon, display_title};
 
-/// The kit's sidebar width, at 100%.
 const SIDEBAR_WIDTH: Pixels = px(255.);
 
-/// One block of the sidebar. The kit's sidebar takes a single item type, so
-/// menus, labelled groups and the recent-pages list share this enum.
 #[derive(Clone)]
 enum Section {
     Menu(Box<SidebarMenu>),
@@ -38,17 +33,17 @@ enum Section {
 impl Collapsible for Section {
     fn is_collapsed(&self) -> bool {
         match self {
-            Section::Menu(menu) => menu.is_collapsed(),
-            Section::Group(group) => group.is_collapsed(),
-            Section::Pages(list) => list.collapsed,
+            Section::Menu(m) => m.is_collapsed(),
+            Section::Group(g) => g.is_collapsed(),
+            Section::Pages(l) => l.collapsed,
         }
     }
 
     fn collapsed(self, collapsed: bool) -> Self {
         match self {
-            Section::Menu(menu) => Section::Menu(Box::new(menu.collapsed(collapsed))),
-            Section::Group(group) => Section::Group(group.collapsed(collapsed)),
-            Section::Pages(list) => Section::Pages(PageList { collapsed, ..list }),
+            Section::Menu(m) => Section::Menu(Box::new(m.collapsed(collapsed))),
+            Section::Group(g) => Section::Group(g.collapsed(collapsed)),
+            Section::Pages(l) => Section::Pages(PageList { collapsed, ..l }),
         }
     }
 }
@@ -56,15 +51,13 @@ impl Collapsible for Section {
 impl SidebarItem for Section {
     fn render(self, id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> impl IntoElement {
         match self {
-            Section::Menu(menu) => menu.render(id, window, cx).into_any_element(),
-            Section::Group(group) => group.render(id, window, cx).into_any_element(),
-            Section::Pages(list) => list.render(cx),
+            Section::Menu(m) => m.render(id, window, cx).into_any_element(),
+            Section::Group(g) => g.render(id, window, cx).into_any_element(),
+            Section::Pages(l) => l.render(cx),
         }
     }
 }
 
-/// A labelled list of video pages, each led by its page icon. Mirrors the
-/// geometry of the kit's group label and menu rows, which only take icons.
 #[derive(Clone)]
 struct PageList {
     label: SharedString,
@@ -94,7 +87,6 @@ impl PageList {
                 let id = page.id;
                 h_flex()
                     .id(ElementId::Name(format!("recent-{}", page.id).into()))
-                    .test_support()
                     .role(Role::TreeItem)
                     .aria_label(page.title.clone())
                     .aria_selected(page.active)
@@ -105,20 +97,17 @@ impl PageList {
                     .overflow_x_hidden()
                     .rounded(radius)
                     .text_sm()
-                    .when(!page.active, |this| this.hover(move |this| this.bg(hover_bg).text_color(hover_fg)))
+                    .when(!page.active, |this| this.hover(move |t| t.bg(hover_bg).text_color(hover_fg)))
                     .when(page.active, |this| this.font_medium().bg(active_bg).text_color(hover_fg))
                     .child(PageIcon::new(page.icon.as_deref()))
                     .child(div().flex_1().min_w_0().truncate().child(page.title))
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |state, cx| state.open_video(id, VideoTab::Script, cx));
-                    })
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.open_video(id, VideoTab::Script, cx)))
                     .into_any_element()
             })))
             .into_any_element()
     }
 }
 
-/// A neutral count shown at the end of a sidebar row.
 fn count_badge(count: usize, cx: &App) -> AnyElement {
     div()
         .px_1p5()
@@ -130,11 +119,7 @@ fn count_badge(count: usize, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The AI edits row's counts: edits waiting for the creator's approval stand
-/// out from the ones still working on their own.
 fn pipeline_badges(running: usize, awaiting: usize, cx: &App) -> AnyElement {
-    // Read against the selected row's fill, the stronger of the row's two
-    // backgrounds, so the count also reads on the plain sidebar.
     let (fill, text) = warning_badge(cx.theme().sidebar_accent, cx);
     h_flex()
         .gap_1()
@@ -143,7 +128,6 @@ fn pipeline_badges(running: usize, awaiting: usize, cx: &App) -> AnyElement {
             this.child(
                 div()
                     .id("pipelines-awaiting")
-                    .test_support()
                     .aria_label(waiting.clone())
                     .px_1p5()
                     .rounded_full()
@@ -159,18 +143,6 @@ fn pipeline_badges(running: usize, awaiting: usize, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The AI edits row's name for assistive technology, with its counts.
-fn pipelines_label(running: usize, awaiting: usize) -> SharedString {
-    let mut parts = vec!["AI edits".to_string()];
-    if running > 0 {
-        parts.push(format!("{running} running"));
-    }
-    if awaiting > 0 {
-        parts.push(format!("{awaiting} waiting for approval"));
-    }
-    parts.join(", ").into()
-}
-
 impl Workspace {
     pub(super) fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
@@ -183,22 +155,21 @@ impl Workspace {
             Route::Video { id, .. } => Some(*id),
             _ => None,
         };
-        let active_runs = state.rows().iter().filter(|row| row.latest_run.is_some_and(|run| run.is_active())).count();
-        let awaiting_runs =
-            state.rows().iter().filter(|row| row.latest_run == Some(RunStatus::AwaitingApproval)).count();
+        let active_runs = state.rows().iter().filter(|r| r.latest_run.is_some_and(|run| run.is_active())).count();
+        let awaiting_runs = state.rows().iter().filter(|r| r.latest_run == Some(RunStatus::AwaitingApproval)).count();
         let active_uploads = state
             .rows()
             .iter()
-            .filter(|row| {
+            .filter(|r| {
                 matches!(
-                    row.latest_upload,
+                    r.latest_upload,
                     Some(UploadStatus::Pending | UploadStatus::Uploading { .. } | UploadStatus::Processing { .. })
                 )
             })
             .count();
 
         let mut views = state.views().to_vec();
-        views.sort_by_key(|view| view.position);
+        views.sort_by_key(|v| v.position);
         let view_items = views.into_iter().map(|view| {
             let id = view.id;
             let handle = self.state.clone();
@@ -208,19 +179,17 @@ impl Workspace {
                     ViewKind::Board => IconName::SquareKanban,
                 }))
                 .active(active_view == Some(id))
-                .on_click(move |_, _, cx| {
-                    handle.update(cx, |state, cx| state.navigate(Route::Database { view: Some(id) }, cx));
-                })
+                .on_click(move |_, _, cx| handle.update(cx, |s, cx| s.navigate(Route::Database { view: Some(id) }, cx)))
         });
 
         let recent: Vec<PageLink> = state
             .recent_videos()
             .into_iter()
-            .map(|video| PageLink {
-                id: video.id,
-                icon: video.icon.clone().map(Into::into),
-                title: display_title(&video.title).into(),
-                active: active_video == Some(video.id),
+            .map(|v| PageLink {
+                id: v.id,
+                icon: v.icon.clone().map(Into::into),
+                title: display_title(&v.title).to_owned().into(),
+                active: active_video == Some(v.id),
             })
             .collect();
 
@@ -228,7 +197,7 @@ impl Workspace {
         let navigate = |route: Route| {
             let state = self.state.clone();
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-                state.update(cx, |state, cx| state.navigate(route.clone(), cx));
+                state.update(cx, |s, cx| s.navigate(route.clone(), cx));
             }
         };
 
@@ -240,13 +209,12 @@ impl Workspace {
                         shortcut_hint(&OpenCommandPalette, window, cx).unwrap_or_else(|| div().into_any_element())
                     })
                     .on_click(move |_, window, cx| {
-                        _ = workspace.update(cx, |workspace, cx| workspace.open_command_palette(window, cx));
+                        _ = workspace.update(cx, |w, cx| w.open_command_palette(window, cx));
                     }),
             )
             .child(
                 SidebarMenuItem::new("AI edits")
                     .icon(Icon::new(IconName::WandSparkles))
-                    .accessibility_label(pipelines_label(active_runs, awaiting_runs))
                     .active(route == Route::Pipelines)
                     .when(active_runs + awaiting_runs > 0, |this| {
                         this.suffix(move |_, cx| pipeline_badges(active_runs, awaiting_runs, cx))
@@ -262,8 +230,7 @@ impl Workspace {
             );
 
         let mut sidebar = Sidebar::new("sidebar")
-            // In pixels, which the kit animates when the sidebar shows or hides.
-            .w(zoomed(SIDEBAR_WIDTH, cx))
+            .w(SIDEBAR_WIDTH)
             .collapsible(SidebarCollapsible::Offcanvas)
             .collapsed(self.sidebar_collapsed)
             .header(self.render_sidebar_header(window, cx))
@@ -314,9 +281,7 @@ impl Workspace {
         let state = self.state.clone();
         let settings = SidebarMenu::new().child(
             SidebarMenuItem::new("Settings").icon(Icon::new(IconName::Settings)).active(settings_active).on_click(
-                move |_, _, cx| {
-                    state.update(cx, |state, cx| state.open_settings(SettingsSection::General, cx));
-                },
+                move |_, _, cx| state.update(cx, |s, cx| s.open_settings(SettingsSection::General, cx)),
             ),
         );
         v_flex()
@@ -326,10 +291,4 @@ impl Workspace {
             .child(div().pt_2().border_t_1().border_color(cx.theme().sidebar_border).child(self.account.clone()))
             .into_any_element()
     }
-}
-
-/// A video title for navigation, with a placeholder for untitled videos.
-pub(crate) fn display_title(title: &str) -> String {
-    let title = title.trim();
-    if title.is_empty() { "Untitled".to_string() } else { title.to_string() }
 }

@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, v_flex};
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString,
-    Styled as _, TestSupportExt as _, Window, div,
+    Styled as _, Window, div,
 };
 
 /// What an empty region would hold and how to fill it: a muted icon, a title,
@@ -42,7 +42,6 @@ impl RenderOnce for EmptyState {
         let muted = cx.theme().muted_foreground;
         v_flex()
             .id(self.id)
-            .test_support()
             .size_full()
             .items_center()
             .justify_center()

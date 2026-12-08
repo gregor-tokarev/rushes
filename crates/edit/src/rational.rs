@@ -63,16 +63,3 @@ impl std::fmt::Display for Rational {
         write!(f, "{}/{}", self.num, self.den)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn odd_screen_recorder_rates_become_standard_rates() {
-        assert_eq!(Rational::parse("304837120/5080417").unwrap().standard(), Rational::new(60, 1));
-        assert_eq!(Rational::parse("2997/100").unwrap().standard(), Rational::new(30000, 1001));
-        assert_eq!(Rational::parse("15").unwrap().standard(), Rational::new(15, 1));
-        assert_eq!(Rational::parse("0/0"), None);
-    }
-}

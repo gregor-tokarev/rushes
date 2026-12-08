@@ -1,5 +1,4 @@
-//! Settings page: General (theme, zoom, week start, folders), YouTube, AI editing and About.
-//! Embeds `publish::YoutubeSettings` and `ai_edit::AiSettings` as sections.
+//! Settings page: General (theme, week start, folders), YouTube, AI editing and About.
 
 mod media_folder;
 
@@ -14,22 +13,19 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use rushes_core::input::display_user_path;
-use rushes_core::settings::{ThemeMode, WeekStart, Zoom, data_dir};
+use rushes_core::settings::{ThemeMode, WeekStart, data_dir};
 
 use crate::ai_edit::AiSettings;
 use crate::publish::YoutubeSettings;
 use crate::route::SettingsSection;
-use crate::shell;
 use crate::state::{AppEvent, AppState};
-use crate::ui::settings::{FIELD_MAX_WIDTH, dropdown_field, setting_group};
+use crate::ui::{FIELD_MAX_WIDTH, setting_group};
 use crate::update::{self, UpdateService};
 
-pub use media_folder::{Commit, MediaFolderEvent, MediaFolderField};
+pub use media_folder::MediaFolderField;
 
 pub struct SettingsPage {
     section: SettingsSection,
-    /// Bumped by [`SettingsPage::open_section`]: the kit's settings keep their
-    /// selected page in element state, so a new key is how a section is opened.
     opened: usize,
     media_folder: Entity<MediaFolderField>,
     youtube: Entity<YoutubeSettings>,
@@ -48,11 +44,9 @@ impl SettingsPage {
                     cx.notify();
                 }
             }),
-            // Their fields render inside this page's groups.
             cx.observe(&youtube, |_, _, cx| cx.notify()),
             cx.observe(&ai, |_, _, cx| cx.notify()),
         ];
-        // About shows where updating stands.
         if let Some(updates) = UpdateService::try_global(cx) {
             subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
@@ -66,44 +60,26 @@ impl SettingsPage {
         }
     }
 
-    /// The section shown when the page was last opened; the creator can pick another in its list.
-    pub fn section(&self) -> SettingsSection {
-        self.section
-    }
-
-    /// Shows `section`, replacing the page the creator picked in the list.
     pub fn open_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.section = section;
         self.opened += 1;
         cx.notify();
     }
 
-    pub fn media_folder(&self) -> &Entity<MediaFolderField> {
-        &self.media_folder
-    }
-
-    /// Saves edits still in a field when the page is left or the app quits: a
-    /// typed media folder that can't be used is put back, with a notification.
     pub fn commit_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.media_folder.update(cx, |field, cx| field.commit(Commit::Revert, false, window, cx).detach());
+        self.media_folder.update(cx, |field, cx| {
+            field.commit(window, cx);
+        });
     }
 
-    /// Saves edits still in a field as the app quits.
     pub fn commit_before_quit(&mut self, cx: &mut Context<Self>) {
         self.media_folder.update(cx, |field, cx| field.commit_before_quit(cx));
     }
 
     fn pages(&self, cx: &App) -> Vec<SettingPage> {
         let media_folder = self.media_folder.clone();
-        let youtube_groups: Vec<SettingGroup> = self
-            .youtube
-            .read(cx)
-            .sections(cx)
-            .into_iter()
-            .map(|section| section.setting_group(&self.youtube))
-            .collect();
-        let ai_groups: Vec<SettingGroup> =
-            AiSettings::sections().into_iter().map(|section| section.setting_group(&self.ai)).collect();
+        let youtube_groups = self.youtube.read(cx).setting_groups(&self.youtube, cx);
+        let ai_groups = AiSettings::setting_groups(&self.ai);
         vec![
             SettingPage::new(SettingsSection::General.label())
                 .icon(Icon::new(IconName::Settings2))
@@ -112,69 +88,46 @@ impl SettingsPage {
                     setting_group().title("Appearance").items(vec![
                         SettingItem::new(
                             "Theme",
-                            dropdown_field(
-                                ThemeMode::ALL
-                                    .iter()
-                                    .map(|mode| (theme_key(*mode), SharedString::from(mode.label())))
-                                    .collect(),
+                            SettingField::dropdown(
+                                ThemeMode::ALL.iter().map(|m| (theme_key(*m), SharedString::from(m.label()))).collect(),
                                 |cx: &App| theme_key(AppState::global(cx).read(cx).settings().theme),
                                 |key: SharedString, cx: &mut App| {
-                                    let Some(mode) = ThemeMode::ALL.into_iter().find(|mode| theme_key(*mode) == key)
-                                    else {
-                                        return;
-                                    };
-                                    AppState::global(cx).update(cx, |state, cx| {
-                                        state.update_settings(cx, |settings| settings.theme = mode)
-                                    });
+                                    if let Some(mode) = ThemeMode::ALL.into_iter().find(|m| theme_key(*m) == key) {
+                                        AppState::global(cx).update(cx, |s, cx| s.update_settings(cx, |st| st.theme = mode));
+                                    }
                                 },
                             ),
                         )
-                        .description(theme_description(AppState::global(cx).read(cx).settings().theme)),
-                        SettingItem::new(
-                            "Zoom",
-                            dropdown_field(
-                                Zoom::LEVELS
-                                    .iter()
-                                    .map(|percent| (zoom_key(Zoom::new(*percent)), Zoom::new(*percent).label().into()))
-                                    .collect(),
-                                |cx: &App| zoom_key(AppState::global(cx).read(cx).settings().zoom),
-                                |key: SharedString, cx: &mut App| {
-                                    let Ok(percent) = key.parse::<u16>() else { return };
-                                    AppState::global(cx).update(cx, |state, cx| {
-                                        state.update_settings(cx, |settings| settings.zoom = Zoom::new(percent))
-                                    });
-                                },
-                            ),
-                        )
-                        .description(shell::zoom_shortcuts())
-                        .keywords(["scale", "font size", "larger", "smaller"]),
+                        .description(match AppState::global(cx).read(cx).settings().theme {
+                            ThemeMode::System => "Follows your operating system’s light or dark appearance.",
+                            ThemeMode::Light | ThemeMode::Dark => "Choose System to follow your operating system’s appearance.",
+                        }),
                         SettingItem::new(
                             "Week starts on",
-                            dropdown_field(
+                            SettingField::dropdown(
                                 WeekStart::ALL
                                     .iter()
-                                    .map(|day| (week_start_key(*day), SharedString::from(day.label())))
+                                    .map(|d| (week_start_key(*d), SharedString::from(d.label())))
                                     .collect(),
                                 |cx: &App| week_start_key(AppState::global(cx).read(cx).settings().week_start),
                                 |key: SharedString, cx: &mut App| {
-                                    let Some(day) = WeekStart::ALL.into_iter().find(|day| week_start_key(*day) == key)
-                                    else {
-                                        return;
-                                    };
-                                    AppState::global(cx).update(cx, |state, cx| {
-                                        state.update_settings(cx, |settings| settings.week_start = day)
-                                    });
+                                    if let Some(day) = WeekStart::ALL.into_iter().find(|d| week_start_key(*d) == key) {
+                                        AppState::global(cx)
+                                            .update(cx, |s, cx| s.update_settings(cx, |st| st.week_start = day));
+                                    }
                                 },
                             ),
                         )
                         .keywords(["calendar", "first day", "monday", "sunday"]),
                     ]),
-                    // Paths are long: their fields sit under the label at any width.
                     setting_group().title("Storage").items(vec![
-                        SettingItem::new("Media folder", media_folder_field(media_folder))
-                            .layout(Axis::Vertical)
-                            .description("Each video gets a folder here for raw footage and AI edit outputs.")
-                            .keywords(["footage", "path"]),
+                        SettingItem::new(
+                            "Media folder",
+                            SettingField::render(move |_, _, _| div().w_full().max_w(FIELD_MAX_WIDTH).child(media_folder.clone())),
+                        )
+                        .layout(Axis::Vertical)
+                        .description("Each video gets a folder here for raw footage and AI edit outputs.")
+                        .keywords(["footage", "path"]),
                         SettingItem::new("Data folder", data_folder_field())
                             .layout(Axis::Vertical)
                             .description("Where Rushes keeps its database and your YouTube sign-in.")
@@ -195,7 +148,6 @@ impl SettingsPage {
     }
 }
 
-/// What Rushes is, and its version.
 fn about_group() -> SettingGroup {
     setting_group().item(
         SettingItem::render(|_, _, cx| {
@@ -226,36 +178,19 @@ fn about_group() -> SettingGroup {
                         ),
                 )
                 .child(div().max_w(FIELD_MAX_WIDTH).text_sm().text_color(cx.theme().muted_foreground).child(
-                    "Plan videos in a Notion-like database, write scripts in rich documents, edit footage \
-                 with AI and upload to YouTube, all on your own computer.",
+                    "Plan videos in a Notion-like database, write scripts in rich documents, edit footage with AI and upload to YouTube, all on your own computer.",
                 ))
         })
         .keywords(["version"]),
     )
 }
 
-/// What the chosen theme does, and how to get the other behaviour.
-fn theme_description(mode: ThemeMode) -> &'static str {
-    match mode {
-        ThemeMode::System => "Follows your operating system’s light or dark appearance.",
-        ThemeMode::Light | ThemeMode::Dark => "Choose System to follow your operating system’s appearance.",
-    }
-}
-
 fn theme_key(mode: ThemeMode) -> SharedString {
     mode.label().to_lowercase().into()
 }
 
-fn zoom_key(zoom: Zoom) -> SharedString {
-    zoom.percent().to_string().into()
-}
-
 fn week_start_key(day: WeekStart) -> SharedString {
     day.label().to_lowercase().into()
-}
-
-fn media_folder_field(field: Entity<MediaFolderField>) -> SettingField<SharedString> {
-    SettingField::render(move |_, _, _| div().w_full().max_w(FIELD_MAX_WIDTH).child(field.clone()))
 }
 
 fn data_folder_field() -> SettingField<SharedString> {
@@ -301,12 +236,10 @@ fn data_folder_field() -> SettingField<SharedString> {
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page_ix = SettingsSection::ALL.iter().position(|section| *section == self.section).unwrap_or(0);
+        let page_ix = SettingsSection::ALL.iter().position(|s| *s == self.section).unwrap_or(0);
         let sidebar_width = window.rem_size() * 14.;
         Settings::new(("settings", self.opened))
             .default_selected_index(SelectIndex { page_ix, group_ix: None })
-            // One width at every window size: resizing the window widens or
-            // narrows the content, not both panes in proportion.
             .sidebar_width(sidebar_width)
             .sidebar_size_range(sidebar_width..sidebar_width)
             .pages(self.pages(cx))

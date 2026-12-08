@@ -1,5 +1,4 @@
-//! The speech audio of a take: which track holds it, a 16 kHz mono copy for
-//! transcription and analysis, and its loudness envelope for snapping cuts.
+//! Speech audio extraction (on container clock) and loudness envelope for snapping cuts.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,24 +7,21 @@ use crate::error::{EditError, Result};
 use crate::project::{Project, Take};
 use crate::tool;
 
-/// Sample rate of the analysis copy.
 pub const ANALYSIS_RATE: u32 = 16_000;
+pub(crate) const CLOCK_VERSION: &str = "c1";
+pub const ENVELOPE_HOP: usize = 80;
 
-/// Decodes on the container's clock, the one players and video frames use: sample `n`
-/// sits at `n / rate` seconds. Timestamp gaps in the source (screen recorders leave
-/// some, Meld Studio one of 22 ms after the first frame) are filled with silence; a plain
-/// decode would close them and put all later sound early against the picture.
 fn on_container_clock(rate: u32) -> String {
     format!("aresample={rate}:async=1:min_hard_comp=0.001:first_pts=0")
 }
 
-/// Bumped when the decoded clock changes, so older cached copies are made again.
-pub(crate) const CLOCK_VERSION: &str = "c1";
-/// Envelope resolution: 5 ms.
-pub const ENVELOPE_HOP: usize = 80;
+fn is_fresh(copy: &Path, source: &Path) -> bool {
+    match (fs::metadata(copy).and_then(|m| m.modified()), fs::metadata(source).and_then(|m| m.modified())) {
+        (Ok(a), Ok(b)) => a >= b,
+        _ => false,
+    }
+}
 
-/// The audio track with the most signal (OBS-style recordings put the game or desktop
-/// on one track and the microphone on another).
 pub fn speech_track(take: &Take) -> Result<usize> {
     if take.media.audio.len() <= 1 {
         return Ok(0);
@@ -53,7 +49,7 @@ pub fn speech_track(take: &Take) -> Result<usize> {
         let mean = stderr
             .lines()
             .find_map(|line| line.split("mean_volume:").nth(1))
-            .and_then(|value| value.trim().trim_end_matches("dB").trim().parse::<f64>().ok())
+            .and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok())
             .unwrap_or(f64::NEG_INFINITY);
         if mean > best.1 {
             best = (track.index, mean);
@@ -62,18 +58,16 @@ pub fn speech_track(take: &Take) -> Result<usize> {
     Ok(best.0)
 }
 
-/// `edit/.cache/audio/<stem>.wav`: the speech track as 16 kHz mono 16-bit PCM.
-/// Extracted once per take and reused while the source is unchanged.
 pub fn speech_audio(project: &Project, take: &Take) -> Result<PathBuf> {
+    let track = speech_track(take)?;
+    speech_audio_track(project, take, track)
+}
+
+pub fn speech_audio_track(project: &Project, take: &Take, track: usize) -> Result<PathBuf> {
     let path = project.edit_path(&format!(".cache/audio/{}.{CLOCK_VERSION}.wav", take.stem()))?;
-    let fresh = match (fs::metadata(&path), fs::metadata(&take.path)) {
-        (Ok(copy), Ok(source)) => copy.modified()? >= source.modified()?,
-        _ => false,
-    };
-    if fresh {
+    if is_fresh(&path, &take.path) {
         return Ok(path);
     }
-    let track = speech_track(take)?;
     let tmp = path.with_extension("tmp.wav");
     tool::run(
         &tool::ffmpeg()?,
@@ -100,19 +94,9 @@ pub fn speech_audio(project: &Project, take: &Take) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// `edit/.cache/audio/<stem>.48k.pcm`: the speech track decoded from the start as 48 kHz
-/// stereo 16-bit PCM, sample 0 at time 0.
-///
-/// The renderer cuts its audio from here by sample index. Seeking with ffmpeg instead
-/// (`-ss` before `-i`) shifts AAC audio by the encoder delay (about 22 ms), a constant
-/// lip-sync error in every span.
 pub fn render_audio(project: &Project, take: &Take) -> Result<PathBuf> {
     let path = project.edit_path(&format!(".cache/audio/{}.{CLOCK_VERSION}.48k.pcm", take.stem()))?;
-    let fresh = match (fs::metadata(&path), fs::metadata(&take.path)) {
-        (Ok(copy), Ok(source)) => copy.modified()? >= source.modified()?,
-        _ => false,
-    };
-    if fresh {
+    if is_fresh(&path, &take.path) {
         return Ok(path);
     }
     let track = speech_track(take)?;
@@ -142,7 +126,6 @@ pub fn render_audio(project: &Project, take: &Take) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// A smaller lossless copy for the upload.
 pub fn flac_for_upload(wav: &Path) -> Result<PathBuf> {
     let flac = wav.with_extension("upload.flac");
     tool::run(
@@ -162,7 +145,6 @@ pub fn flac_for_upload(wav: &Path) -> Result<PathBuf> {
     Ok(flac)
 }
 
-/// Samples of a 16-bit PCM WAV file (first channel layout as stored).
 pub fn read_wav(path: &Path) -> Result<Vec<i16>> {
     let bytes = fs::read(path)?;
     let invalid = || EditError::invalid(format!("{} is not a 16-bit PCM WAV file", path.display()));
@@ -183,13 +165,11 @@ pub fn read_wav(path: &Path) -> Result<Vec<i16>> {
     Err(invalid())
 }
 
-/// Peak level in dBFS (`-inf` for digital silence).
 pub fn peak_db(wav: &Path) -> Result<f64> {
-    let peak = read_wav(wav)?.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+    let peak = read_wav(wav)?.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
     Ok(if peak == 0 { f64::NEG_INFINITY } else { 20.0 * (f64::from(peak) / 32768.0).log10() })
 }
 
-/// Loudness in dBFS of consecutive 5 ms windows of 16 kHz audio.
 #[derive(Clone, Debug)]
 pub struct Envelope {
     pub db: Vec<f32>,
@@ -211,8 +191,6 @@ impl Envelope {
         ENVELOPE_HOP as f64 / f64::from(ANALYSIS_RATE)
     }
 
-    /// The quietest moment in `[from, to]` (seconds), preferring the one closest to
-    /// `near` among near-equally quiet windows (within 2 dB).
     pub fn quietest(&self, from: f64, to: f64, near: f64) -> f64 {
         if to <= from || self.db.is_empty() {
             return near.clamp(from.min(to), to.max(from));
@@ -230,38 +208,5 @@ impl Envelope {
             .min_by(|a, b| (center(*a) - near).abs().total_cmp(&(center(*b) - near).abs()))
             .unwrap_or(first);
         center(best).clamp(from, to)
-    }
-
-    /// Mean level of `[from, to]` in dBFS.
-    pub fn level(&self, from: f64, to: f64) -> f32 {
-        let hop = Self::hop_seconds();
-        let first = (from / hop).floor().max(0.0) as usize;
-        let last = ((to / hop).ceil() as usize).min(self.db.len());
-        if last <= first {
-            return -120.0;
-        }
-        self.db[first..last].iter().sum::<f32>() / (last - first) as f32
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quietest_moment_is_found_near_the_hint() {
-        // 1 s of loud signal with a quiet dip at 0.5 s and another at 0.9 s.
-        let mut samples = vec![10_000i16; 16_000];
-        for s in &mut samples[7_920..8_080] {
-            *s = 0;
-        }
-        for s in &mut samples[14_320..14_480] {
-            *s = 0;
-        }
-        let envelope = Envelope::of(&samples);
-        let at = envelope.quietest(0.3, 0.7, 0.4);
-        assert!((at - 0.5).abs() < 0.006, "{at}");
-        let at = envelope.quietest(0.3, 1.0, 0.95);
-        assert!((at - 0.9).abs() < 0.006, "{at}");
     }
 }

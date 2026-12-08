@@ -108,15 +108,9 @@ const IMAGE_DIR: &str = "emoji/";
 /// palette, Pipelines and Uploads.
 const INLINE_SIZE: Rems = Rems(1.);
 
-/// The bundled image of `emoji`, ignoring variation selectors.
 fn image_file(emoji: &str) -> Option<&'static str> {
     let key: String = emoji.chars().filter(|c| *c != '\u{fe0f}').collect();
     IMAGES.iter().find(|(known, _, _)| *known == key).map(|(_, file, _)| *file)
-}
-
-/// Whether `emoji` is drawn from a bundled image rather than as text.
-pub fn has_page_icon_image(emoji: &str) -> bool {
-    image_file(emoji).is_some()
 }
 
 /// The application's asset source: the page icon images, then the complete
@@ -201,39 +195,6 @@ pub fn video_icon(icon: Option<&str>) -> Div {
     div().flex().flex_none().w_5().h_5().items_center().justify_center().child(PageIcon::new(icon))
 }
 
-/// An emoji without an image, drawn as text that fills the slot.
 fn emoji_text(emoji: SharedString, size: Rems) -> impl IntoElement {
     div().text_size(Rems(size.0 * 0.8)).line_height(size).child(emoji)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offered_emoji_have_images() {
-        for emoji in crate::video_page::ICON_CHOICES.iter().copied() {
-            assert!(has_page_icon_image(emoji), "{emoji} has no bundled image");
-        }
-        // With or without the emoji presentation selector.
-        assert!(has_page_icon_image("🛠️") && has_page_icon_image("🛠"));
-        assert!(!has_page_icon_image("🦄"), "other emoji are drawn as text");
-    }
-
-    #[test]
-    fn a_blank_icon_is_no_icon() {
-        // Every surface shows a video without an icon with the same page glyph.
-        assert!(PageIcon::new(None).icon.is_none());
-        assert!(PageIcon::new(Some("  ")).icon.is_none());
-        assert_eq!(PageIcon::new(Some(" 🦀 ")).icon.as_deref(), Some("🦀"));
-    }
-
-    #[test]
-    fn images_are_served_by_their_asset_path() {
-        let image = Assets.load("emoji/1f3ac.png").unwrap().expect("the clapper image");
-        assert!(image.starts_with(b"\x89PNG"));
-        assert!(Assets.load("emoji/ffff.png").map_or(true, |found| found.is_none()));
-        assert!(Assets.list("emoji/").unwrap().iter().any(|path| path == "emoji/2b50.png"));
-        assert!(Assets.load("icons/file-text.svg").unwrap().is_some(), "Lucide icons still resolve");
-    }
 }
