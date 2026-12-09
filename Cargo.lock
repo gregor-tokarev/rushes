@@ -5690,7 +5690,7 @@ dependencies = [
 
 [[package]]
 name = "rushes"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "async-signal",
  "chrono",
@@ -5709,7 +5709,7 @@ dependencies = [
 
 [[package]]
 name = "rushes-core"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -5722,7 +5722,7 @@ dependencies = [
 
 [[package]]
 name = "rushes-edit"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -5734,7 +5734,7 @@ dependencies = [
 
 [[package]]
 name = "rushes-pipeline"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "libc",
  "rushes-edit",
@@ -5746,7 +5746,7 @@ dependencies = [
 
 [[package]]
 name = "rushes-update"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "flate2",
  "serde",
@@ -5759,7 +5759,7 @@ dependencies = [
 
 [[package]]
 name = "rushes-youtube"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "base64 0.22.1",
  "chrono",
