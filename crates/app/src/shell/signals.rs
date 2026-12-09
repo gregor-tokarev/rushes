@@ -1,11 +1,7 @@
-//! Termination signals: SIGTERM (logout, `systemctl stop`, `kill`), SIGINT
-//! (Ctrl+C in a terminal) and SIGHUP (the terminal closed) quit like Ctrl+Q,
-//! so the quit hooks write edits that are still waiting for their save delay.
+//! Graceful quit on SIGTERM / SIGINT / SIGHUP so pending edits flush before exit.
 
 use gpui_kit::App;
 
-/// Calls `quit` on the first termination signal; a second one while the app
-/// is still shutting down ends the process at once. Call once at startup.
 #[cfg(unix)]
 pub fn on_termination_signal(cx: &mut App, quit: impl FnOnce(&mut App) + 'static) {
     use async_signal::{Signal, Signals};
@@ -19,11 +15,9 @@ pub fn on_termination_signal(cx: &mut App, quit: impl FnOnce(&mut App) + 'static
         }
     };
     let (received, first) = futures::channel::oneshot::channel();
-    // Listened to off the main thread, which stops running tasks once it starts quitting.
     cx.background_executor()
         .spawn(async move {
             let Some(Ok(signal)) = signals.next().await else { return };
-            // Quit first: logging can't fail any more, but the quit must not depend on it.
             _ = received.send(());
             log_line!("rushes: {signal:?} received, saving and quitting");
             if let Some(Ok(signal)) = signals.next().await {
@@ -40,7 +34,5 @@ pub fn on_termination_signal(cx: &mut App, quit: impl FnOnce(&mut App) + 'static
     .detach();
 }
 
-/// Termination signals are a Unix concept; elsewhere the window's close and
-/// Quit are the ways out.
 #[cfg(not(unix))]
 pub fn on_termination_signal(_: &mut App, _: impl FnOnce(&mut App) + 'static) {}

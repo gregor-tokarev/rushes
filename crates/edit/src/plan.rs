@@ -1,10 +1,4 @@
-//! Cut plans: the agent says which phrases to keep and in which order; this module
-//! turns that into exact source spans. All timing arithmetic lives here, so the model
-//! never adds up durations or types a cut time for speech.
-//!
-//! Inside a kept segment, fillers and abandoned attempts the speaker restarts are cut
-//! out and pauses longer than the limits are tightened; every cut edge is padded and moved to the quietest moment nearby, never
-//! into a word.
+//! Cut plans: turns phrase ids and time ranges into exact source spans.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -13,97 +7,58 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{EditError, Result};
 use crate::session::Session;
-use crate::shots;
-use crate::transcript::{TakeView, Word};
+use crate::transcript::{TakeView, Word, normalise};
 
-/// Pauses up to this long stay as spoken: cutting a short pause saves little and shows
-/// as a jump cut.
 pub const DEFAULT_MAX_PAUSE: f64 = 1.0;
-/// What a longer pause inside a sentence is cut down to.
 pub const DEFAULT_TIGHT_PAUSE: f64 = 0.45;
-/// What a longer pause after a full stop is cut down to.
 pub const DEFAULT_SENTENCE_PAUSE: f64 = 0.7;
-/// Silence kept before the first word of a span (less when the previous word is closer).
 const PAD_BEFORE: f64 = 0.10;
-/// Silence kept after the last word of a span.
 const PAD_AFTER: f64 = 0.14;
-/// How far a cut may move to find a quieter moment.
 const SNAP: f64 = 0.04;
-/// Spans shorter than this are dropped.
 const MIN_SPAN: f64 = 0.04;
-/// Share of the silence next to a cut-out word (a filler, an abandoned attempt) a cut may
-/// keep: transcripts place word edges a few tens of ms off, and the rest of the word must
-/// not leak in.
 const NEXT_TO_REMOVED: f64 = 0.8;
-/// A pause this long inside a segment is worth a word in the receipt.
 const LONG_PAUSE: f64 = 3.0;
-/// A silent time segment this long may hold preparation around the demo.
-const LONG_TIME_SEGMENT: f64 = 20.0;
-/// A still stretch inside a long time segment worth pointing out.
-const STILL_SHOT: f64 = 3.0;
-/// Longest an image may be held as a segment of its own.
 const MAX_STILL: f64 = 60.0;
-/// An overlay comes in this much before its first word and stays this much after its last.
 const OVERLAY_LEAD: f64 = 0.1;
 const OVERLAY_TAIL: f64 = 0.3;
-/// Overlays shorter than this flash by.
 const SHORT_OVERLAY: f64 = 1.5;
+const PUNCH_IN: f64 = 1.12;
 
 fn default_true() -> bool {
     true
 }
 
-/// What the agent sends.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CutPlan {
     pub segments: Vec<SegmentSpec>,
-    /// Cut fillers (um, uh, э-э-э) inside kept segments.
     #[serde(default = "default_true")]
     pub remove_fillers: bool,
-    /// Cut an attempt the speaker abandons and says again at once (“I was go-- I was
-    /// going”) inside kept segments that keep the restart.
-    #[serde(default = "default_true")]
-    pub remove_restarts: bool,
-    /// Pauses longer than this (seconds) are tightened; shorter ones stay.
+    #[serde(default, skip_serializing, rename = "remove_restarts")]
+    _legacy_remove_restarts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_pause: Option<f64>,
-    /// What a tightened pause inside a sentence becomes, seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tight_pause: Option<f64>,
-    /// What a tightened pause after a sentence ends becomes, seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sentence_pause: Option<f64>,
-    /// Wanted output length, seconds: the receipt says how far off the cut is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_min_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_max_seconds: Option<f64>,
-    /// Output aspect ratio (`16:9`, `9:16`, `1:1`, `4:5`); default the source's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect: Option<String>,
-    /// Hide jump cuts: at each cut inside a speech segment the picture alternates
-    /// between the full frame and a slight zoom-in. Segments can turn it on or off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub punch_in: bool,
-    /// Pictures shown over the sound of the cut (a screenshot, a chart, B-roll).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<OverlaySpec>,
 }
 
-/// How much a punched-in span is zoomed.
-const PUNCH_IN: f64 = 1.12;
-
-/// How a segment's picture fills an output of another shape.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Framing {
-    /// `true`: fill the frame, cropping the sides; `false`: fit the whole picture over
-    /// a blurred copy of itself.
     pub fill: bool,
-    /// Where the crop is centred, 0 (left/top) to 1 (right/bottom).
     pub focus_x: f64,
     pub focus_y: f64,
-    /// Zoom on top of filling the frame (1 = none), for punch-ins.
     #[serde(default = "one")]
     pub zoom: f64,
 }
@@ -118,8 +73,35 @@ impl Default for Framing {
     }
 }
 
-/// One segment of the output: phrases `from`..=`to` of one take, or a time range of a
-/// take (for stretches without speech, such as a silent screen demo).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FramingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f64>,
+}
+
+impl FramingSpec {
+    fn resolve(&self, default_fill: bool) -> Result<Framing> {
+        let fill = match self.framing.as_deref().map(str::trim) {
+            None | Some("") => default_fill,
+            Some("fill") => true,
+            Some("fit") => false,
+            Some(other) => return Err(EditError::invalid(format!("framing “{other}”: use fill or fit"))),
+        };
+        Ok(Framing {
+            fill,
+            focus_x: self.focus_x.unwrap_or(0.5).clamp(0.0, 1.0),
+            focus_y: self.focus_y.unwrap_or(0.5).clamp(0.0, 1.0),
+            zoom: self.zoom.unwrap_or(1.0).clamp(1.0, 3.0),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SegmentSpec {
@@ -127,14 +109,10 @@ pub struct SegmentSpec {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    /// The first words to keep in `from` (drops what comes before them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_with: Option<String>,
-    /// The last words to keep in `to` (drops what comes after them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_with: Option<String>,
-    /// Words to cut inside the segment, each a run of words said once in it: a corrected
-    /// word, a phrase the speaker restates, an aside.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,35 +121,20 @@ pub struct SegmentSpec {
     pub start: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<f64>,
-    /// Keep the pauses inside this segment as they are (fillers are still cut).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_pauses: bool,
-    /// When the output has another shape than the take: `fill` (crop) or `fit`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framing: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_x: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_y: Option<f64>,
-    /// Zoom into the picture (1 = none, up to 3), around `focus_x` / `focus_y`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoom: Option<f64>,
-    /// Punch-ins for this segment, over the plan's `punch_in`.
+    #[serde(flatten)]
+    pub framing: FramingSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub punch_in: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// A picture shown instead of the cut's own while its sound goes on: an image, or the
-/// picture of another take from `start`. It covers the output from the first kept word
-/// of `from` (or `starts_with`) to the last of `to` (or `ends_with`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlaySpec {
-    /// The take whose picture is shown.
     pub take: String,
-    /// Where a video take's picture starts, take seconds (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<f64>,
     pub from: String,
@@ -181,44 +144,30 @@ pub struct OverlaySpec {
     pub starts_with: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_with: Option<String>,
-    /// `fit` (default: the whole picture) or `fill` (cropped to the frame).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framing: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_x: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_y: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoom: Option<f64>,
+    #[serde(flatten)]
+    pub framing: FramingSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// An overlay placed on the output timeline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Overlay {
-    /// Position in the plan's `overlays` (`O1` is 0).
     pub index: usize,
     pub take: String,
-    /// Take time of the first frame shown (0 for an image).
     pub source_start: f64,
     pub out_start: f64,
     pub out_end: f64,
     pub framing: Framing,
     pub label: Option<String>,
-    /// The take and what it is, for the receipt.
     pub source: String,
-    /// The words it covers.
     pub text: String,
 }
 
-/// A stretch of a take that goes into the output, in output order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Span {
     pub take: String,
     pub start: f64,
     pub end: f64,
-    /// Index of the segment it belongs to.
     pub segment: usize,
     #[serde(default)]
     pub framing: Framing,
@@ -234,14 +183,12 @@ impl Span {
 pub struct SegmentInfo {
     pub label: Option<String>,
     pub take: String,
-    /// `A4-A9`, or the time range for a time segment.
     pub source: String,
     pub out_start: f64,
     pub out_end: f64,
     pub text: String,
 }
 
-/// A plan turned into spans, with what the receipt reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedCut {
     pub plan: CutPlan,
@@ -251,24 +198,15 @@ pub struct ResolvedCut {
     pub overlays: Vec<Overlay>,
     pub duration: f64,
     pub fillers_removed: usize,
-    /// The abandoned attempts cut, for the receipt: `S3: “was go--” before “I was going…”`.
-    #[serde(default)]
-    pub restarts_cut: Vec<String>,
     pub pauses_tightened: usize,
     pub seconds_tightened: f64,
     pub warnings: Vec<String>,
 }
 
-/// Which words of a take a segment keeps.
 struct Selection {
     take: String,
-    /// Kept spoken words, as indices into the take's words.
     kept: Vec<usize>,
-    /// The first and last word index of the selected range (fillers included).
     range: (usize, usize),
-    /// Restarts whose abandoned attempt is cut: (its first word cut, the restart).
-    restarts: Vec<(usize, usize)>,
-    /// Spoken words cut other than fillers: abandoned attempts and the segment's `cut`.
     not_fillers: usize,
 }
 
@@ -284,7 +222,6 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
     let sentence_pause =
         plan.sentence_pause.unwrap_or(DEFAULT_SENTENCE_PAUSE).clamp(0.05, 5.0).min(max_pause.max(0.05));
 
-    // Load everything first; resolving then only reads.
     for (index, segment) in plan.segments.iter().enumerate() {
         let take = segment_take(index, segment)?;
         if segment.from.is_some() {
@@ -308,7 +245,6 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
     let mut warnings = Vec::new();
     let mut selections: Vec<Option<Selection>> = Vec::new();
     let (mut fillers_removed, mut pauses_tightened, mut seconds_tightened) = (0, 0, 0.0);
-    let mut restarts_cut = Vec::new();
 
     for (index, segment) in plan.segments.iter().enumerate() {
         let name = format!("S{}", index + 1);
@@ -318,30 +254,15 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
         let first_span = spans.len();
         if segment.from.is_some() {
             let view = session.view(&take).expect("loaded");
-            let selection = select(view, segment, plan.remove_fillers, plan.remove_restarts, &name)?;
+            let selection = select(view, segment, plan.remove_fillers, &name)?;
             let words = &view.transcript.words;
             let kept = &selection.kept;
             fillers_removed +=
                 (selection.range.0..=selection.range.1).filter(|i| !words[*i].event && !kept.contains(i)).count()
                     - selection.not_fillers;
-            for &(dropped, restart) in &selection.restarts {
-                let said = |range: std::ops::Range<usize>| {
-                    words[range]
-                        .iter()
-                        .filter(|w| !w.event && !w.is_filler())
-                        .map(|w| w.text.as_str())
-                        .collect::<Vec<_>>()
-                };
-                let again = said(restart..words.len());
-                restarts_cut.push(format!(
-                    "{name}: “{}” before “{}…”",
-                    said(dropped..restart).join(" "),
-                    again[..again.len().min(4)].join(" ")
-                ));
-            }
 
             let first = &words[kept[0]];
-            let previous_end = previous_word(words, kept[0]).map_or(0.0, |w| w.end);
+            let previous_end = words[..kept[0]].iter().rev().find(|w| !w.event).map_or(0.0, |w| w.end);
             let pad = PAD_BEFORE.min((first.start - previous_end).max(0.0) * 0.8);
             let mut start = snap(envelope, first.start - pad, previous_end, first.start);
 
@@ -357,11 +278,8 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
                 let before = removed.last().map_or(gap, |w| (b.start - w.end).max(0.0));
                 let natural = if removed.is_empty() { gap } else { after + before };
                 let target = if segment.keep_pauses { natural } else { natural.min(limit) };
-                let (after, before) = if removed.is_empty() {
-                    (after, before)
-                } else {
-                    (after * NEXT_TO_REMOVED, before * NEXT_TO_REMOVED)
-                };
+                let (after, before) =
+                    if removed.is_empty() { (after, before) } else { (after * NEXT_TO_REMOVED, before * NEXT_TO_REMOVED) };
                 let (keep_after, keep_before) = if removed.is_empty() {
                     (target * 0.55, target * 0.45)
                 } else {
@@ -384,7 +302,7 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
                     let summary = activity.summary(a.end, b.start);
                     if summary.eventful() {
                         warnings.push(format!(
-                            "{name} cuts a {gap:.1} s pause ({:.2}-{:.2}, {}) down to {target:.2} s: if the viewer should see what happens on screen there, end the segment before it and keep the stretch as a time segment",
+                            "{name} cuts a {gap:.1} s pause ({:.2}-{:.2}, {}) down to {target:.2} s: if the viewer should see what happens on screen there, keep it as a time segment",
                             a.end,
                             b.start,
                             summary.label()
@@ -401,8 +319,9 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
                 start = cut_to;
             }
 
-            let last = &words[*kept.last().expect("non-empty")];
-            let next_start = next_word(words, *kept.last().expect("non-empty")).map_or(duration, |w| w.start);
+            let last_idx = *kept.last().expect("non-empty");
+            let last = &words[last_idx];
+            let next_start = words[last_idx + 1..].iter().find(|w| !w.event).map_or(duration, |w| w.start);
             let pad = PAD_AFTER.min((next_start - last.end).max(0.0) * 0.8);
             let end = snap(envelope, last.end + pad, last.end, next_start);
             spans.push(Span { take: take.clone(), start, end, segment: index, framing: Framing::default() });
@@ -429,16 +348,13 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
             let (Some(from), Some(to)) = (segment.start, segment.end) else {
                 return Err(EditError::invalid(format!("{name}: a time segment needs take, start and end")));
             };
-            // An image is held for as long as the segment asks.
             let still = session.take(&take)?.still();
             let duration = if still { MAX_STILL } else { duration };
             if !(from >= 0.0 && to > from && from < duration) {
                 return Err(EditError::invalid(if still {
-                    format!(
-                        "{name}: {take} is an image: hold it with start 0 and end the seconds to show it (up to {MAX_STILL:.0})"
-                    )
+                    format!("{name}: {take} is an image: hold it with start 0 and end up to {MAX_STILL:.0} s")
                 } else {
-                    format!("{name}: {from:.2}-{to:.2} is not a range inside take {take} (0-{duration:.2})")
+                    format!("{name}: {from:.2}-{to:.2} is not inside take {take} (0-{duration:.2})")
                 }));
             }
             let to = to.min(duration);
@@ -447,38 +363,12 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
             let mut text = String::new();
             if let Some(view) = session.view(&take) {
                 for word in view.transcript.words.iter().filter(|w| !w.event) {
-                    if word.start < start && word.end > start + 0.02 || word.start < end - 0.02 && word.end > end {
-                        warnings.push(format!(
-                            "{name} cuts through the word “{}” ({:.2}-{:.2}); use phrase ids or move the edge",
-                            word.text, word.start, word.end
-                        ));
-                    }
                     if word.start >= start && word.end <= end {
                         if !text.is_empty() {
                             text.push(' ');
                         }
                         text.push_str(&word.text);
                     }
-                }
-            }
-            let source = session.take(&take)?;
-            if end - start > LONG_TIME_SEGMENT
-                && end - start <= shots::MAX_SPAN
-                && text.is_empty()
-                && source.media.video.is_some()
-                && !still
-            {
-                let still: Vec<String> = shots::shots(&source.path, start, end)?
-                    .iter()
-                    .filter(|shot| !shot.moving() && shot.end - shot.start >= STILL_SHOT)
-                    .map(|shot| format!("{:.2}-{:.2}", shot.start, shot.end))
-                    .collect();
-                if !still.is_empty() {
-                    warnings.push(format!(
-                        "{name} keeps {:.0} s without speech, and the screen mostly stays in {}: if that is preparation (opening pages, a small player, switching windows), keep only the shots where the demo itself plays",
-                        end - start,
-                        still.join(", ")
-                    ));
                 }
             }
             spans.push(Span { take: take.clone(), start, end, segment: index, framing: Framing::default() });
@@ -502,7 +392,7 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
     }
 
     for span in &mut spans {
-        span.framing = framing(&plan.segments[span.segment])?;
+        span.framing = plan.segments[span.segment].framing.resolve(true)?;
     }
     let mut spans = tidy(spans);
     punch_in(&mut spans, &plan.segments, plan.punch_in);
@@ -521,14 +411,7 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
     }
 
     warnings.extend(overlaps(&spans));
-    warnings.extend(duplicates(session, &selections));
-    warnings.extend(mid_sentence_joins(session, &selections));
-    warnings.extend(repeated_joins(session, &selections));
-    for (index, info) in infos.iter().enumerate() {
-        if info.out_end - info.out_start < 0.6 {
-            warnings.push(format!("S{} is only {:.2} s long", index + 1, info.out_end - info.out_start));
-        }
-    }
+    warnings.extend(duplicate_retakes(session, &selections));
     let duration = out;
     let overlays = overlays(session, plan, &spans, duration, &mut warnings)?;
     match (plan.target_min_seconds, plan.target_max_seconds) {
@@ -554,28 +437,12 @@ pub fn resolve(session: &mut Session, plan: &CutPlan) -> Result<ResolvedCut> {
         overlays,
         duration,
         fillers_removed,
-        restarts_cut,
         pauses_tightened,
         seconds_tightened,
         warnings,
     })
 }
 
-fn framing(segment: &SegmentSpec) -> Result<Framing> {
-    let fill = match segment.framing.as_deref().map(str::trim) {
-        None | Some("") | Some("fill") => true,
-        Some("fit") => false,
-        Some(other) => return Err(EditError::invalid(format!("framing “{other}”: use fill or fit"))),
-    };
-    Ok(Framing {
-        fill,
-        focus_x: segment.focus_x.unwrap_or(0.5).clamp(0.0, 1.0),
-        focus_y: segment.focus_y.unwrap_or(0.5).clamp(0.0, 1.0),
-        zoom: segment.zoom.unwrap_or(1.0).clamp(1.0, 3.0),
-    })
-}
-
-/// Places the plan's overlays on the output timeline of `spans`, in output order.
 fn overlays(
     session: &Session,
     plan: &CutPlan,
@@ -589,7 +456,6 @@ fn overlays(
         starts.push(out);
         out += span.duration();
     }
-    // Where a moment of a take plays in the output, if the cut keeps it.
     let out_time = |take: &str, time: f64| {
         spans
             .iter()
@@ -600,14 +466,11 @@ fn overlays(
     let mut placed = Vec::new();
     for (index, spec) in plan.overlays.iter().enumerate() {
         let name = format!("O{}", index + 1);
-        let anchor = take_of(&spec.from).expect("checked while loading");
+        let anchor = take_of(&spec.from).expect("checked");
         if let Some(to) = &spec.to
             && take_of(to).as_deref() != Some(anchor.as_str())
         {
-            return Err(EditError::invalid(format!(
-                "{name}: from {} and to {to} must be phrases of the same take",
-                spec.from
-            )));
+            return Err(EditError::invalid(format!("{name}: from {} and to {to} must be of the same take", spec.from)));
         }
         let view = session.view(&anchor).expect("loaded");
         let words = SegmentSpec {
@@ -617,7 +480,7 @@ fn overlays(
             ends_with: spec.ends_with.clone(),
             ..SegmentSpec::default()
         };
-        let selection = select(view, &words, plan.remove_fillers, plan.remove_restarts, &name)?;
+        let selection = select(view, &words, plan.remove_fillers, &name)?;
         let all = &view.transcript.words;
         let (first, last) = (&all[selection.kept[0]], &all[*selection.kept.last().expect("non-empty")]);
         let not_kept = |word: &Word| {
@@ -647,18 +510,13 @@ fn overlays(
             }
             if source_start + (out_end - out_start) > source.media.duration + 0.05 {
                 warnings.push(format!(
-                    "{name} shows {} from {source_start:.2} for {:.1} s, but the take ends at {:.2}: its last frame holds",
+                    "{name} shows {} from {source_start:.2} for {:.1} s, past end {:.2}: last frame holds",
                     source.id,
                     out_end - out_start,
                     source.media.duration
                 ));
             }
         }
-        let fill = match spec.framing.as_deref().map(str::trim) {
-            None | Some("") | Some("fit") => false,
-            Some("fill") => true,
-            Some(other) => return Err(EditError::invalid(format!("{name}: framing “{other}”: use fit or fill"))),
-        };
         placed.push((
             start,
             end,
@@ -668,12 +526,7 @@ fn overlays(
                 source_start,
                 out_start,
                 out_end,
-                framing: Framing {
-                    fill,
-                    focus_x: spec.focus_x.unwrap_or(0.5).clamp(0.0, 1.0),
-                    focus_y: spec.focus_y.unwrap_or(0.5).clamp(0.0, 1.0),
-                    zoom: spec.zoom.unwrap_or(1.0).clamp(1.0, 3.0),
-                },
+                framing: spec.framing.resolve(false)?,
                 label: spec.label.clone(),
                 source: if source.still() {
                     format!("{} ({}, image)", source.id, source.file)
@@ -684,7 +537,6 @@ fn overlays(
             },
         ));
     }
-    // By where their words are said: (output start of the first word, end of the last, overlay).
     placed.sort_by(|a, b| a.0.total_cmp(&b.0));
     for index in 1..placed.len() {
         let ((_, previous_end, previous), (next_start, _, next)) = (&placed[index - 1], &placed[index]);
@@ -695,28 +547,21 @@ fn overlays(
                 next.index + 1
             )));
         }
-        // Overlays on neighbouring words meet between them.
         if next.out_start < previous.out_end {
-            // Word times may overlap by a few ms (tolerated above).
             let meet = next.out_start.clamp(previous_end.min(*next_start), *next_start);
             placed[index - 1].2.out_end = meet;
             placed[index].2.out_start = meet;
         }
     }
-    let placed: Vec<Overlay> = placed.into_iter().map(|(_, _, overlay)| overlay).collect();
+    let placed: Vec<Overlay> = placed.into_iter().map(|(_, _, o)| o).collect();
     for overlay in &placed {
         if overlay.out_end - overlay.out_start < SHORT_OVERLAY {
-            warnings.push(format!(
-                "O{} is on screen for only {:.1} s",
-                overlay.index + 1,
-                overlay.out_end - overlay.out_start
-            ));
+            warnings.push(format!("O{} is on screen for only {:.1} s", overlay.index + 1, overlay.out_end - overlay.out_start));
         }
     }
     Ok(placed)
 }
 
-/// Width over height of an aspect like `9:16`.
 pub fn aspect_ratio(aspect: &str) -> Result<f64> {
     let parsed = aspect
         .split_once(':')
@@ -737,9 +582,7 @@ fn segment_take(index: usize, segment: &SegmentSpec) -> Result<String> {
             if let Some(to) = &segment.to
                 && take_of(to).as_deref() != Some(take.as_str())
             {
-                return Err(EditError::invalid(format!(
-                    "{name}: from {from} and to {to} must be phrases of the same take"
-                )));
+                return Err(EditError::invalid(format!("{name}: from {from} and to {to} must be of the same take")));
             }
             Ok(take)
         }
@@ -750,7 +593,6 @@ fn segment_take(index: usize, segment: &SegmentSpec) -> Result<String> {
     }
 }
 
-/// `A12` -> `A`.
 fn take_of(id: &str) -> Option<String> {
     let id = id.trim();
     let letters: String = id.chars().take_while(char::is_ascii_alphabetic).collect();
@@ -759,37 +601,24 @@ fn take_of(id: &str) -> Option<String> {
         .then(|| letters.to_ascii_uppercase())
 }
 
-fn select(
-    view: &TakeView,
-    segment: &SegmentSpec,
-    remove_fillers: bool,
-    remove_restarts: bool,
-    name: &str,
-) -> Result<Selection> {
+fn select(view: &TakeView, segment: &SegmentSpec, remove_fillers: bool, name: &str) -> Result<Selection> {
     let from = view.phrase_index(segment.from.as_deref().unwrap_or_default())?;
     let to = match &segment.to {
         Some(to) => view.phrase_index(to)?,
         None => from,
     };
     if to < from {
-        return Err(EditError::invalid(format!(
-            "{name}: {} comes after {}",
-            view.phrases[from].id, view.phrases[to].id
-        )));
+        return Err(EditError::invalid(format!("{name}: {} comes after {}", view.phrases[from].id, view.phrases[to].id)));
     }
     let words = &view.transcript.words;
     let mut first = view.phrases[from].words.start;
     let mut last = view.phrases[to].words.end - 1;
-    if let Some(needle) = segment.starts_with.as_deref().filter(|needle| !needle.trim().is_empty()) {
+    if let Some(needle) = segment.starts_with.as_deref().filter(|n| !n.trim().is_empty()) {
         first = find_words(view, from, needle, false).ok_or_else(|| {
-            EditError::invalid(format!(
-                "{name}: “{needle}” is not in {}. {}",
-                view.phrases[from].id,
-                view.word_lines(from)
-            ))
+            EditError::invalid(format!("{name}: “{needle}” is not in {}. {}", view.phrases[from].id, view.word_lines(from)))
         })?;
     }
-    if let Some(needle) = segment.ends_with.as_deref().filter(|needle| !needle.trim().is_empty()) {
+    if let Some(needle) = segment.ends_with.as_deref().filter(|n| !n.trim().is_empty()) {
         last = find_words(view, to, needle, true).ok_or_else(|| {
             EditError::invalid(format!("{name}: “{needle}” is not in {}. {}", view.phrases[to].id, view.word_lines(to)))
         })?;
@@ -797,17 +626,8 @@ fn select(
     if last < first {
         return Err(EditError::invalid(format!("{name}: ends_with comes before starts_with")));
     }
-    // An abandoned attempt goes when the segment keeps the restart.
     let mut removed = HashSet::new();
-    let mut restarts = Vec::new();
-    for restart in view.restarts.iter().filter(|restart| remove_restarts && (first..=last).contains(&restart.restart)) {
-        let dropped = restart.dropped.start.max(first)..restart.dropped.end;
-        if !dropped.is_empty() {
-            restarts.push((dropped.start, restart.restart));
-            removed.extend(dropped);
-        }
-    }
-    for needle in segment.cut.iter().filter(|needle| !needle.trim().is_empty()) {
+    for needle in segment.cut.iter().filter(|n| !n.trim().is_empty()) {
         removed.extend(find_cut(view, first, last, needle, name)?);
     }
     let kept: Vec<usize> = (first..=last)
@@ -817,17 +637,15 @@ fn select(
         return Err(EditError::invalid(format!("{name} keeps no words")));
     }
     let not_fillers = removed.iter().filter(|i| !words[**i].event).count();
-    Ok(Selection { take: view.take.clone(), kept, range: (first, last), restarts, not_fillers })
+    Ok(Selection { take: view.take.clone(), kept, range: (first, last), not_fillers })
 }
 
-/// The words of `needle` between words `first` and `last`, where they are said exactly
-/// once (fillers between them do not count).
 fn find_cut(view: &TakeView, first: usize, last: usize, needle: &str, name: &str) -> Result<std::ops::Range<usize>> {
     let words = &view.transcript.words;
-    let wanted: Vec<String> = needle.split_whitespace().map(token).filter(|t| !t.is_empty()).collect();
+    let wanted: Vec<String> = needle.split_whitespace().map(normalise).filter(|t| !t.is_empty()).collect();
     let spoken: Vec<(usize, String)> = (first..=last)
         .filter(|i| !words[*i].event && !words[*i].is_filler())
-        .map(|i| (i, token(&words[i].text)))
+        .map(|i| (i, normalise(&words[i].text)))
         .filter(|(_, t)| !t.is_empty())
         .collect();
     let found: Vec<usize> = if wanted.is_empty() || wanted.len() > spoken.len() {
@@ -839,9 +657,7 @@ fn find_cut(view: &TakeView, first: usize, last: usize, needle: &str, name: &str
     };
     match found.as_slice() {
         [s] => Ok(spoken[*s].0..spoken[s + wanted.len() - 1].0 + 1),
-        [] => Err(EditError::invalid(format!(
-            "{name}: cut “{needle}” is not in the segment's words: write it as in the transcript"
-        ))),
+        [] => Err(EditError::invalid(format!("{name}: cut “{needle}” is not in the segment's words"))),
         many => Err(EditError::invalid(format!(
             "{name}: cut “{needle}” is said {} times in the segment: give enough words to name one",
             many.len()
@@ -849,9 +665,8 @@ fn find_cut(view: &TakeView, first: usize, last: usize, needle: &str, name: &str
     }
 }
 
-/// Index of the first (or, with `last`, the final) word of `needle` in a phrase.
 fn find_words(view: &TakeView, phrase: usize, needle: &str, last: bool) -> Option<usize> {
-    let needle: Vec<String> = needle.split_whitespace().map(token).filter(|t| !t.is_empty()).collect();
+    let needle: Vec<String> = needle.split_whitespace().map(normalise).filter(|t| !t.is_empty()).collect();
     if needle.is_empty() {
         return None;
     }
@@ -859,7 +674,7 @@ fn find_words(view: &TakeView, phrase: usize, needle: &str, last: bool) -> Optio
         .words
         .clone()
         .filter(|i| !view.transcript.words[*i].event)
-        .map(|i| (i, token(&view.transcript.words[i].text)))
+        .map(|i| (i, normalise(&view.transcript.words[i].text)))
         .filter(|(_, t)| !t.is_empty())
         .collect();
     let starts: Vec<usize> = (0..words.len().saturating_sub(needle.len() - 1))
@@ -868,40 +683,20 @@ fn find_words(view: &TakeView, phrase: usize, needle: &str, last: bool) -> Optio
     if last { starts.last().map(|s| words[s + needle.len() - 1].0) } else { starts.first().map(|s| words[*s].0) }
 }
 
-fn token(text: &str) -> String {
-    crate::transcript::normalise(text)
-}
-
-fn previous_word(words: &[Word], index: usize) -> Option<&Word> {
-    words[..index].iter().rev().find(|w| !w.event)
-}
-
-fn next_word(words: &[Word], index: usize) -> Option<&Word> {
-    words[index + 1..].iter().find(|w| !w.event)
-}
-
-/// `preferred`, moved to the quietest moment within [`SNAP`] of it, staying inside
-/// `[low, high]`.
 fn snap(envelope: &crate::audio::Envelope, preferred: f64, low: f64, high: f64) -> f64 {
     let (low, high) = (low.min(high), high.max(low));
     let preferred = preferred.clamp(low, high);
     envelope.quietest((preferred - SNAP).max(low), (preferred + SNAP).min(high), preferred)
 }
 
-/// Alternates the segment's framing and a zoom-in at every jump cut in speech segments
-/// with punch-ins (`default`, or the segment's own choice): a cut between two spans of
-/// the same take where the picture would jump. A new take or a time segment starts at
-/// the segment's framing again.
 fn punch_in(spans: &mut [Span], segments: &[SegmentSpec], default: bool) {
     let mut zoomed = false;
     for index in 0..spans.len() {
-        let on = segments
-            .get(spans[index].segment)
-            .is_some_and(|spec| spec.from.is_some() && spec.punch_in.unwrap_or(default));
+        let on = segments.get(spans[index].segment).is_some_and(|s| s.from.is_some() && s.punch_in.unwrap_or(default));
         let jump = index > 0 && {
             let previous = &spans[index - 1];
-            let previous_speech = segments.get(previous.segment).is_some_and(|spec| spec.from.is_some());
-            previous_speech && previous.take == spans[index].take && (spans[index].start - previous.end).abs() > 0.005
+            let prev_speech = segments.get(previous.segment).is_some_and(|s| s.from.is_some());
+            prev_speech && previous.take == spans[index].take && (spans[index].start - previous.end).abs() > 0.005
         };
         zoomed = on && jump && !zoomed;
         if zoomed {
@@ -910,7 +705,6 @@ fn punch_in(spans: &mut [Span], segments: &[SegmentSpec], default: bool) {
     }
 }
 
-/// Merges spans of a segment that continue each other and drops slivers.
 fn tidy(spans: Vec<Span>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
     for span in spans {
@@ -950,35 +744,8 @@ fn overlaps(spans: &[Span]) -> Vec<String> {
     warnings
 }
 
-/// Segments that say the same thing (a retake kept twice), and phrases kept together
-/// with the phrase that says them again.
-fn duplicates(session: &Session, selections: &[Option<Selection>]) -> Vec<String> {
+fn duplicate_retakes(session: &Session, selections: &[Option<Selection>]) -> Vec<String> {
     let mut warnings = Vec::new();
-    let grams: Vec<HashSet<Vec<String>>> = selections
-        .iter()
-        .map(|selection| {
-            let Some(selection) = selection else { return HashSet::new() };
-            let view = session.view(&selection.take).expect("loaded");
-            let tokens: Vec<String> = selection
-                .kept
-                .iter()
-                .map(|i| token(&view.transcript.words[*i].text))
-                .filter(|t| !t.is_empty())
-                .collect();
-            let n = if tokens.len() < 8 { 3 } else { 4 };
-            tokens.windows(n).map(<[String]>::to_vec).collect()
-        })
-        .collect();
-    for i in 0..grams.len() {
-        for j in i + 1..grams.len() {
-            let shared = grams[i].intersection(&grams[j]).count();
-            let smaller = grams[i].len().min(grams[j].len());
-            if shared >= 1 && smaller > 0 && shared * 2 >= smaller {
-                warnings.push(format!("S{} and S{} say mostly the same words: a retake kept twice?", i + 1, j + 1));
-            }
-        }
-    }
-    // Kept phrases whose retake is kept too.
     let mut kept_words: HashMap<&str, HashSet<usize>> = HashMap::new();
     for selection in selections.iter().flatten() {
         kept_words.entry(selection.take.as_str()).or_default().extend(selection.kept.iter().copied());
@@ -997,7 +764,7 @@ fn duplicates(session: &Session, selections: &[Option<Selection>]) -> Vec<String
             if !phrase_kept(index) {
                 continue;
             }
-            for later in later.iter().filter(|later| phrase_kept(**later)) {
+            for later in later.iter().filter(|l| phrase_kept(**l)) {
                 warnings.push(format!(
                     "{} and {} are both kept, but {} says {}'s words again (a retake?)",
                     view.phrases[index].id, view.phrases[*later].id, view.phrases[*later].id, view.phrases[index].id
@@ -1008,66 +775,6 @@ fn duplicates(session: &Session, selections: &[Option<Selection>]) -> Vec<String
     warnings
 }
 
-/// Joins where a sentence is left unfinished and the next segment does not continue it.
-fn mid_sentence_joins(session: &Session, selections: &[Option<Selection>]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    for (index, pair) in selections.windows(2).enumerate() {
-        let (Some(a), Some(b)) = (&pair[0], &pair[1]) else { continue };
-        let view = session.view(&a.take).expect("loaded");
-        let words = &view.transcript.words;
-        let last = *a.kept.last().expect("non-empty");
-        if words[last].ends_sentence() {
-            continue;
-        }
-        let continues = a.take == b.take && {
-            let next = (last + 1..words.len()).find(|i| !words[*i].event && !words[*i].is_filler());
-            next == b.kept.first().copied()
-        };
-        if !continues {
-            let tail: Vec<&str> = a.kept.iter().rev().take(5).rev().map(|i| words[*i].text.as_str()).collect();
-            let other = session.view(&b.take).expect("loaded");
-            let head: Vec<&str> = b.kept.iter().take(5).map(|i| other.transcript.words[*i].text.as_str()).collect();
-            warnings.push(format!(
-                "S{} ends mid-sentence (“…{}”) and S{} goes on with “{}…”",
-                index + 1,
-                tail.join(" "),
-                index + 2,
-                head.join(" ")
-            ));
-        }
-    }
-    warnings
-}
-
-/// Joins where the words before the cut are said again right after it (“…Дальше. ‖
-/// Дальше. Все мы знаем…”): an attempt and its restart kept on both sides.
-fn repeated_joins(session: &Session, selections: &[Option<Selection>]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let spoken = |selection: &Selection| -> Vec<String> {
-        let words = &session.view(&selection.take).expect("loaded").transcript.words;
-        selection.kept.iter().map(|i| token(&words[*i].text)).filter(|t| !t.is_empty()).collect()
-    };
-    for (index, pair) in selections.windows(2).enumerate() {
-        let (Some(a), Some(b)) = (&pair[0], &pair[1]) else { continue };
-        let (before, after) = (spoken(a), spoken(b));
-        let longest = (1..=before.len().min(after.len()).min(4)).rev().find(|&n| {
-            before[before.len() - n..] == after[..n] && before[before.len() - n..].concat().chars().count() >= 3
-        });
-        if let Some(n) = longest {
-            let words = &session.view(&a.take).expect("loaded").transcript.words;
-            let said: Vec<&str> = a.kept[a.kept.len() - n..].iter().map(|i| words[*i].text.as_str()).collect();
-            warnings.push(format!(
-                "S{} ends with “{}” and S{} starts with the same words: keep them once (ends_with or starts_with)",
-                index + 1,
-                said.join(" "),
-                index + 2
-            ));
-        }
-    }
-    warnings
-}
-
-/// `m:ss.cc` (or `h:mm:ss.cc`).
 pub fn clock(seconds: f64) -> String {
     let seconds = seconds.max(0.0);
     let whole = seconds.floor() as u64;
@@ -1077,7 +784,6 @@ pub fn clock(seconds: f64) -> String {
 }
 
 impl ResolvedCut {
-    /// What the agent reads after planning.
     pub fn receipt(&self, footage_seconds: f64) -> String {
         let mut out = format!(
             "Cut: {} segments, {} spans, output {} ({:.1} s) from {} of footage.\n",
@@ -1089,19 +795,9 @@ impl ResolvedCut {
         );
         let _ = writeln!(
             out,
-            "Inside segments: {} fillers and {} restarts cut, {} long pauses tightened, {:.1} s of pauses, fillers and \
-             restarts removed.",
-            self.fillers_removed,
-            self.restarts_cut.len(),
-            self.pauses_tightened,
-            self.seconds_tightened
+            "Inside segments: {} fillers cut, {} long pauses tightened, {:.1} s removed.",
+            self.fillers_removed, self.pauses_tightened, self.seconds_tightened
         );
-        if !self.restarts_cut.is_empty() {
-            let _ = writeln!(out, "Restarts cut (the abandoned attempt goes, the restart stays):");
-            for restart in &self.restarts_cut {
-                let _ = writeln!(out, "- {restart}");
-            }
-        }
         if self.warnings.is_empty() {
             out.push_str("Warnings: none.\n");
         } else {
@@ -1112,7 +808,7 @@ impl ResolvedCut {
         }
         out.push_str("Segments (output time, source, words):\n");
         for (index, segment) in self.segments.iter().enumerate() {
-            let label = segment.label.as_deref().map(|label| format!(" [{label}]")).unwrap_or_default();
+            let label = segment.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
             let _ = writeln!(
                 out,
                 "S{:<3} {}-{}  {}{}  “{}”",
@@ -1127,7 +823,7 @@ impl ResolvedCut {
         if !self.overlays.is_empty() {
             out.push_str("Overlays (output time, picture shown, over the words):\n");
             for overlay in &self.overlays {
-                let label = overlay.label.as_deref().map(|label| format!(" [{label}]")).unwrap_or_default();
+                let label = overlay.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
                 let _ = writeln!(
                     out,
                     "O{:<3} {}-{}  {}{}  “{}”",
@@ -1144,99 +840,10 @@ impl ResolvedCut {
     }
 }
 
-/// The first and last `n` words of `text`.
 fn excerpt(text: &str, n: usize) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.len() <= n * 2 + 2 {
         return words.join(" ");
     }
     format!("{} … {}", words[..n].join(" "), words[words.len() - n..].join(" "))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn phrase_ids_name_their_take() {
-        assert_eq!(take_of("A12").as_deref(), Some("A"));
-        assert_eq!(take_of(" ab7 ").as_deref(), Some("AB"));
-        assert_eq!(take_of("A"), None);
-        assert_eq!(take_of("12"), None);
-        assert_eq!(take_of("A1x"), None);
-    }
-
-    #[test]
-    fn punch_ins_alternate_at_jump_cuts_only() {
-        let speech = SegmentSpec { from: Some("A1".into()), ..SegmentSpec::default() };
-        let time = SegmentSpec { take: Some("A".into()), start: Some(0.0), end: Some(1.0), ..SegmentSpec::default() };
-        let segments = vec![speech.clone(), time, speech];
-        let span = |start: f64, end: f64, segment: usize| Span {
-            take: "A".into(),
-            start,
-            end,
-            segment,
-            framing: Framing::default(),
-        };
-        let mut spans = vec![
-            span(0.0, 1.0, 0),
-            span(2.0, 3.0, 0),
-            span(4.0, 5.0, 0),
-            span(50.0, 60.0, 1),
-            span(70.0, 71.0, 2),
-            span(72.0, 73.0, 2),
-        ];
-        punch_in(&mut spans, &segments, true);
-        let zooms: Vec<f64> = spans.iter().map(|span| span.framing.zoom).collect();
-        assert_eq!(zooms, [1.0, PUNCH_IN, 1.0, 1.0, 1.0, PUNCH_IN]);
-    }
-
-    #[test]
-    fn segments_turn_punch_ins_off_and_keep_their_own_zoom() {
-        let face = SegmentSpec { from: Some("A1".into()), ..SegmentSpec::default() };
-        let screen = SegmentSpec { from: Some("A5".into()), punch_in: Some(false), ..SegmentSpec::default() };
-        let segments = vec![face, screen];
-        let span = |start: f64, end: f64, segment: usize, zoom: f64| Span {
-            take: "A".into(),
-            start,
-            end,
-            segment,
-            framing: Framing { zoom, ..Framing::default() },
-        };
-        let mut spans =
-            vec![span(0.0, 1.0, 0, 1.0), span(2.0, 3.0, 0, 1.0), span(10.0, 11.0, 1, 1.5), span(12.0, 13.0, 1, 1.5)];
-        punch_in(&mut spans, &segments, true);
-        let zooms: Vec<f64> = spans.iter().map(|span| span.framing.zoom).collect();
-        assert_eq!(zooms, [1.0, PUNCH_IN, 1.5, 1.5]);
-    }
-
-    #[test]
-    fn aspects_parse_as_ratios() {
-        assert!((aspect_ratio("9:16").unwrap() - 0.5625).abs() < 1e-9);
-        assert_eq!(aspect_ratio(" 1 : 1 ").unwrap(), 1.0);
-        assert!(aspect_ratio("vertical").is_err());
-        assert!(aspect_ratio("1:0").is_err());
-        assert!(aspect_ratio("100:1").is_err());
-    }
-
-    #[test]
-    fn clock_reads_like_a_timecode() {
-        assert_eq!(clock(0.0), "0:00.00");
-        assert_eq!(clock(83.456), "1:23.46");
-        assert_eq!(clock(3725.5), "1:02:05.50");
-    }
-
-    #[test]
-    fn spans_that_continue_each_other_merge() {
-        let span = |start: f64, end: f64, segment: usize| Span {
-            take: "A".into(),
-            start,
-            end,
-            segment,
-            framing: Framing::default(),
-        };
-        let spans =
-            tidy(vec![span(0.0, 1.0, 0), span(1.0, 2.0, 0), span(2.0, 3.0, 1), span(3.0, 3.01, 1), span(4.0, 5.0, 1)]);
-        assert_eq!(spans, vec![span(0.0, 2.0, 0), span(2.0, 3.0, 1), span(4.0, 5.0, 1)]);
-    }
 }

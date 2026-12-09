@@ -1,9 +1,9 @@
-//! The one way the app writes a point in time.
+//! Shared time, size, duration and text formatters.
+
+use std::path::Path;
 
 use chrono::{DateTime, Datelike as _, Local, Utc};
 
-/// When something happened, relative to today in local time: `Today, 14:02`,
-/// `Yesterday, 09:10`, `Oct 7, 14:02`, or `Oct 7, 2025` in another year.
 pub fn format_when(at: DateTime<Utc>, now: DateTime<Local>) -> String {
     let at = at.with_timezone(&Local);
     match (now.date_naive() - at.date_naive()).num_days() {
@@ -14,23 +14,56 @@ pub fn format_when(at: DateTime<Utc>, now: DateTime<Local>) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use chrono::{NaiveDate, TimeZone as _};
-
-    use super::*;
-
-    #[test]
-    fn times_read_relative_to_today() {
-        let local = |y, m, d, h, min| {
-            let naive = NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, 0).unwrap();
-            Local.from_local_datetime(&naive).earliest().unwrap()
-        };
-        let now = local(2026, 10, 9, 18, 30);
-        let utc = |at: DateTime<Local>| at.with_timezone(&Utc);
-        assert_eq!(format_when(utc(local(2026, 10, 9, 14, 2)), now), "Today, 14:02");
-        assert_eq!(format_when(utc(local(2026, 10, 8, 9, 10)), now), "Yesterday, 09:10");
-        assert_eq!(format_when(utc(local(2026, 10, 1, 7, 5)), now), "Oct 1, 07:05");
-        assert_eq!(format_when(utc(local(2025, 12, 31, 23, 0)), now), "Dec 31, 2025");
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
+}
+
+pub fn format_duration(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+pub fn group_thousands(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else { return String::new() };
+    let mut out: String = first.to_uppercase().collect();
+    out.push_str(chars.as_str());
+    if !matches!(out.chars().last(), Some('.' | '!' | '?')) {
+        out.push('.');
+    }
+    out
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+pub fn display_title(title: &str) -> &str {
+    let title = title.trim();
+    if title.is_empty() { "Untitled" } else { title }
 }

@@ -11,13 +11,13 @@ use gpui_kit::{
 };
 
 use super::elements::shortcut_hint;
-use super::sidebar::display_title;
 use super::{GoBack, GoForward, OpenCommandPalette, ToggleSidebar, ToggleTheme, Workspace};
 use crate::route::{Route, VideoTab};
 use crate::state::AppState;
-use crate::ui::PageIcon;
-use crate::ui::zoom::title_bar_height;
+use crate::ui::{PageIcon, display_title};
 use crate::update;
+
+const BREADCRUMB_TITLE_CHARS: usize = 48;
 
 impl Workspace {
     pub(super) fn render_title_bar(
@@ -28,7 +28,6 @@ impl Workspace {
     ) -> impl IntoElement {
         if onboarding {
             return TitleBar::new()
-                .h(title_bar_height(cx))
                 .child(div().text_sm().font_medium().text_color(cx.theme().muted_foreground).child("Rushes"))
                 .into_any_element();
         }
@@ -41,7 +40,6 @@ impl Workspace {
         let is_dark = cx.theme().is_dark();
 
         TitleBar::new()
-            .h(title_bar_height(cx))
             .child(
                 h_flex()
                     .id("title-bar-navigation")
@@ -83,7 +81,6 @@ impl Workspace {
                     .pr_2()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(update::restart_button(cx))
-                    // The sidebar has Search; this one stands in while it is hidden.
                     .when(collapsed, |this| {
                         this.child(
                             Button::new("open-search")
@@ -93,8 +90,7 @@ impl Workspace {
                                 .label("Search")
                                 .when_some(search_shortcut, |this, hint| this.child(hint))
                                 .on_click(move |_, window, cx| {
-                                    _ = workspace
-                                        .update(cx, |workspace, cx| workspace.open_command_palette(window, cx));
+                                    _ = workspace.update(cx, |w, cx| w.open_command_palette(window, cx));
                                 }),
                         )
                     })
@@ -112,10 +108,6 @@ impl Workspace {
     }
 }
 
-/// Longest video title the breadcrumb shows before eliding the rest.
-const BREADCRUMB_TITLE_CHARS: usize = 48;
-
-/// `title`, elided with `…` past [`BREADCRUMB_TITLE_CHARS`] so the title bar keeps room for its actions.
 fn shorten(title: &str) -> String {
     match title.char_indices().nth(BREADCRUMB_TITLE_CHARS) {
         Some((end, _)) => format!("{}…", title[..end].trim_end()),
@@ -123,8 +115,6 @@ fn shorten(title: &str) -> String {
     }
 }
 
-/// One step of the breadcrumb: a label, the page icon of a video, and where
-/// a click on it goes.
 struct Crumb {
     label: SharedString,
     page_icon: Option<Option<SharedString>>,
@@ -141,34 +131,28 @@ impl Crumb {
         self
     }
 
-    /// Leads the label with a video's page icon (`None`: it has none).
     fn page_icon(mut self, icon: Option<&str>) -> Self {
-        self.page_icon = Some(icon.map(|icon| SharedString::from(icon.to_owned())));
+        self.page_icon = Some(icon.map(|i| SharedString::from(i.to_owned())));
         self
     }
 }
 
-/// Where the main area is: `Videos › Board`, `Videos › [icon] Title › Script`.
-///
-/// The kit's breadcrumb takes text only; this one keeps its geometry (gap,
-/// chevron separators, muted steps and a foreground last step) and leads a
-/// video's step with its page icon.
 fn breadcrumb(state: &gpui_kit::Entity<AppState>, cx: &App) -> impl IntoElement {
     let app = state.read(cx);
     let videos = || Crumb::new("Videos").to(Route::default());
     let crumbs = match app.route().clone() {
         Route::Database { view } => {
             let view = view
-                .and_then(|id| app.views().iter().find(|known| known.id == id))
-                .or_else(|| app.views().iter().min_by_key(|view| view.position));
+                .and_then(|id| app.views().iter().find(|v| v.id == id))
+                .or_else(|| app.views().iter().min_by_key(|v| v.position));
             let mut crumbs = vec![videos()];
-            crumbs.extend(view.map(|view| Crumb::new(view.name.clone())));
+            crumbs.extend(view.map(|v| Crumb::new(v.name.clone())));
             crumbs
         }
         Route::Video { id, tab } => match app.video(id) {
             Some(video) => vec![
                 videos(),
-                Crumb::new(shorten(&display_title(&video.title)))
+                Crumb::new(shorten(display_title(&video.title)))
                     .page_icon(video.icon.as_deref())
                     .to(Route::Video { id, tab: VideoTab::Script }),
                 Crumb::new(tab.label()),
@@ -177,7 +161,6 @@ fn breadcrumb(state: &gpui_kit::Entity<AppState>, cx: &App) -> impl IntoElement 
         },
         Route::Pipelines => vec![Crumb::new("AI edits")],
         Route::Uploads => vec![Crumb::new("Uploads")],
-        // The settings list picks sections on its own, so the route's section can be stale.
         Route::Settings { .. } => vec![Crumb::new("Settings")],
         Route::Onboarding => vec![Crumb::new("Welcome")],
     };
@@ -197,9 +180,9 @@ fn breadcrumb(state: &gpui_kit::Entity<AppState>, cx: &App) -> impl IntoElement 
                 .when_some(crumb.page_icon, |this, icon| this.child(PageIcon::new(icon.as_deref())))
                 .child(div().min_w_0().truncate().child(crumb.label))
                 .when_some(crumb.route, |this, route| {
-                    this.role(Role::Link).cursor_pointer().on_click(move |_, _, cx| {
-                        state.update(cx, |state, cx| state.navigate(route.clone(), cx));
-                    })
+                    this.role(Role::Link)
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| state.update(cx, |s, cx| s.navigate(route.clone(), cx)))
                 })
                 .into_any_element();
             separator.into_iter().chain([step])

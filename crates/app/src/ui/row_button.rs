@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Rems, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use super::KeyboardFocus as _;
@@ -69,7 +69,6 @@ impl RenderOnce for RowButton {
         let active = cx.theme().secondary_active;
         h_flex()
             .id(self.id)
-            .test_support()
             .role(Role::Button)
             .aria_label(self.label.clone())
             .keyboard_focus(&focus, window, cx)

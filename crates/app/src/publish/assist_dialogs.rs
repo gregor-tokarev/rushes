@@ -1,7 +1,7 @@
-//! The dialog that asks the agent for a video's details: what it works from, and
-//! the creator's own words for it.
+//! Dialog asking the agent to write a video's YouTube details.
 
 use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::{App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window};
 use rushes_core::VideoId;
@@ -9,9 +9,7 @@ use rushes_core::VideoId;
 use super::assistant::{DetailSources, PublishAssistant};
 use super::ui::{FieldRow, help_text};
 use crate::ui::dialog::form_footer;
-use crate::ui::notification;
 
-/// Asks for instructions, then has the agent write the details of `video_id`.
 pub(super) fn open_details_dialog(video_id: VideoId, sources: DetailSources, window: &mut Window, cx: &mut App) {
     let Some(assistant) = PublishAssistant::try_global(cx) else { return };
     let last = assistant.read(cx).last_instructions(video_id).to_owned();
@@ -26,10 +24,9 @@ pub(super) fn open_details_dialog(video_id: VideoId, sources: DetailSources, win
             .footer(form_footer("write-details-cancel", "write-details-commit", "Write"))
             .on_ok(move |_, window, cx| {
                 let instructions = form.read(cx).instructions.read(cx).value().to_string();
-                let started = assistant.update(cx, |assistant, cx| assistant.write_details(video_id, instructions, cx));
-                if let Err(error) = started {
+                if let Err(error) = assistant.update(cx, |a, cx| a.write_details(video_id, instructions, cx)) {
                     window.push_notification(
-                        notification::error(error.to_string(), cx).title("Couldn’t write the details"),
+                        Notification::error(error.to_string()).title("Couldn’t write the details"),
                         cx,
                     );
                 }
@@ -39,7 +36,6 @@ pub(super) fn open_details_dialog(video_id: VideoId, sources: DetailSources, win
     instructions.update(cx, |input, cx| input.focus(window, cx));
 }
 
-/// The details dialog's content.
 struct DetailsForm {
     sources: DetailSources,
     instructions: Entity<TextareaState>,
@@ -55,30 +51,16 @@ impl DetailsForm {
         });
         Self { sources, instructions }
     }
-
-    /// What the agent works from, and what happens to what the form holds.
-    fn description(&self) -> &'static str {
-        match (self.sources.script, self.sources.transcript) {
-            (true, true) => {
-                "The agent writes them from the script and the transcript of the footage, in place of what \
-                 the form has. Links and the chapter list in the description stay. You can undo it."
-            }
-            (true, false) => {
-                "The agent writes them from the script, in place of what the form has. There’s no \
-                 transcript yet: an AI edit makes one. Links and the chapter list in the description stay. \
-                 You can undo it."
-            }
-            _ => {
-                "The agent writes them from the transcript of the footage, in place of what the form has. \
-                 Links and the chapter list in the description stay. You can undo it."
-            }
-        }
-    }
 }
 
 impl Render for DetailsForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().gap_4().child(help_text(self.description(), cx).text_sm()).child(
+        let desc = match (self.sources.script, self.sources.transcript) {
+            (true, true) => "Writes from the script and footage transcript. Existing links and chapters stay. You can undo it.",
+            (true, false) => "Writes from the script (no transcript yet). Existing links and chapters stay. You can undo it.",
+            _ => "Writes from the footage transcript. Existing links and chapters stay. You can undo it.",
+        };
+        v_flex().gap_4().child(help_text(desc, cx).text_sm()).child(
             FieldRow::new("Instructions")
                 .help("Optional. The agent follows them before its own rules.")
                 .control(Textarea::new(&self.instructions).aria_label("Instructions")),

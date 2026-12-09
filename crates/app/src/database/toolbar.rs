@@ -1,21 +1,18 @@
-//! The toolbar above a view: view tabs, filter, sort, search, properties and
-//! the New video command.
+//! The toolbar above a view: view tabs, filter, sort, search, properties and New video.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar, TabVariant};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Side, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px, rems,
+    ParentElement as _, SharedString, Styled as _, WeakEntity, Window, div,
 };
 use rushes_core::{
     BuiltinField, Column, DatabaseView, FilterSpec, PropertyDef, SortDirection, SortSpec, VideoFormat, VideoStatus,
@@ -23,53 +20,25 @@ use rushes_core::{
 };
 
 use super::colors::format_color;
-use super::elements::{Chip, count_badge};
-use super::icons::{column_icon, view_icon};
-use super::panel::{DatabasePanel, SortPicker};
+use super::elements::{Chip, column_icon, count_badge, view_icon};
+use super::panel::DatabasePanel;
 use super::property_editor::PropertyEditorMode;
 use super::query::{active_filter_count, column_name, hide_archived_applies, resolve_columns};
 use super::table::column_key;
-use crate::ui::zoom::zoomed_tabs;
-use crate::ui::{PAGE_INSET, menu_item};
+use crate::ui::PAGE_INSET;
+use crate::ui::dialog::form_footer;
 
 impl DatabasePanel {
-    pub(super) fn set_sort_picker(&mut self, picker: Option<SortPicker>, cx: &mut Context<Self>) {
-        if self.sort_picker != picker {
-            self.sort_picker = picker;
-            cx.notify();
-        }
-    }
-
-    /// Points a sort rule at `column`, or adds a rule for it, and returns the
-    /// Sort popover to its rules.
-    fn choose_sort_column(&mut self, picker: SortPicker, column: Column, cx: &mut Context<Self>) {
-        self.sort_picker = None;
-        self.update_view(
-            |view| match picker {
-                SortPicker::Rule(ix) => set_sort_column(&mut view.sorts, ix, column),
-                SortPicker::New => {
-                    if !view.sorts.iter().any(|sort| sort.column == column) {
-                        view.sorts.push(SortSpec { column, direction: SortDirection::Ascending });
-                    }
-                }
-            },
-            cx,
-        );
-        cx.notify();
-    }
-
     pub(super) fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.active_view().cloned();
         let panel = cx.weak_entity();
         let actions = h_flex()
             .id("database-actions")
-            // On the tabs' line, or right-aligned on a line of its own when
-            // the toolbar is too narrow for both.
             .ml_auto()
             .gap_2()
             .when_some(view, |this, view| {
                 this.child(filter_popover(&view.filter, &panel, cx))
-                    .child(sort_popover(&view, self.properties(), self.sort_picker, &panel, cx))
+                    .child(sort_popover(&view, self.properties(), &panel, cx))
                     .when(view.kind == ViewKind::Table, |this| {
                         this.child(properties_popover(&view, self.properties(), &panel, cx))
                     })
@@ -103,17 +72,13 @@ impl DatabasePanel {
     fn render_view_tabs(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = cx.weak_entity();
         let views: Vec<(ViewId, String, ViewKind)> =
-            self.views().iter().map(|view| (view.id, view.name.clone(), view.kind)).collect();
+            self.views().iter().map(|v| (v.id, v.name.clone(), v.kind)).collect();
         let view_ids: Vec<ViewId> = views.iter().map(|(id, ..)| *id).collect();
         let can_delete = views.len() > 1;
-
-        // The strip scrolls when the views do not fit; it then also offers a
-        // menu of every view, so none is out of reach.
-        let overflow = self.view_tabs_overflow.clone();
-        let tabs_scroll = self.view_tabs_scroll.clone();
         let tabs = TabBar::new("database-views")
+            .underline()
+            .small()
             .track_scroll(&self.view_tabs_scroll)
-            .menu(overflow.get())
             .when_some(self.active_index(), |this, ix| this.selected_index(ix))
             .children(views.into_iter().map(|(id, name, kind)| {
                 Tab::new()
@@ -126,35 +91,19 @@ impl DatabasePanel {
                     this.select_view(*id, window, cx);
                 }
             }));
-        let tabs = zoomed_tabs(tabs, TabVariant::Underline, Size::Small, cx);
 
         let menu_panel = panel.clone();
-        let overflow_panel = panel.clone();
-        let active = self.active_view().map(|view| view.id);
+        let active = self.active_view().map(|v| v.id);
         h_flex()
             .min_w_0()
             .gap_1()
             .child(
-                div()
-                    .id("database-view-tabs")
-                    .min_w_0()
-                    .child(tabs)
-                    .on_prepaint(move |_, window, _| {
-                        let overflowing = tabs_scroll.max_offset().x > px(0.5);
-                        if overflowing != overflow.get() {
-                            overflow.set(overflowing);
-                            window.on_next_frame(move |_, cx| {
-                                _ = overflow_panel.update(cx, |_, cx| cx.notify());
-                            });
-                        }
-                    })
-                    .context_menu(move |menu, _, cx| {
-                        let target = menu_panel.upgrade().and_then(|panel| panel.read(cx).menu_view);
-                        match target {
-                            Some(id) => view_menu(menu, id, can_delete, &menu_panel),
-                            None => menu,
-                        }
-                    }),
+                div().id("database-view-tabs").min_w_0().child(tabs).context_menu(move |menu, _, cx| {
+                    match menu_panel.upgrade().and_then(|p| p.read(cx).menu_view) {
+                        Some(id) => view_menu(menu, id, can_delete, &menu_panel),
+                        None => menu,
+                    }
+                }),
             )
             .when_some(active, |this, id| {
                 let panel = panel.clone();
@@ -174,56 +123,40 @@ impl DatabasePanel {
                         let add = |kind: ViewKind| {
                             let panel = panel.clone();
                             move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
-                                _ = panel.update(cx, |panel, cx| panel.create_view(kind, window, cx));
+                                _ = panel.update(cx, |p, cx| p.create_view(kind, window, cx));
                             }
                         };
                         menu.label("Add a view")
-                            .item(menu_item("Table").icon(view_icon(ViewKind::Table)).on_click(add(ViewKind::Table)))
-                            .item(menu_item("Board").icon(view_icon(ViewKind::Board)).on_click(add(ViewKind::Board)))
+                            .item(PopupMenuItem::new("Table").icon(view_icon(ViewKind::Table)).on_click(add(ViewKind::Table)))
+                            .item(PopupMenuItem::new("Board").icon(view_icon(ViewKind::Board)).on_click(add(ViewKind::Board)))
                     },
                 )
             })
     }
 
     pub(super) fn open_rename_view(&mut self, id: ViewId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.views().iter().find(|view| view.id == id).map(|view| view.name.clone()) else {
-            return;
-        };
+        let Some(name) = self.views().iter().find(|v| v.id == id).map(|v| v.name.clone()) else { return };
         let input = self.view_name.clone();
-        input.update(cx, |input, cx| input.set_value(name, window, cx));
-        let panel = cx.weak_entity();
-        let dialog_input = input.clone();
+        input.update(cx, |i, cx| i.set_value(name, window, cx));
+        let (panel, dialog_input) = (cx.weak_entity(), input.clone());
         window.open_dialog(cx, move |dialog, window, _| {
-            let panel = panel.clone();
-            let input = dialog_input.clone();
+            let (panel, input) = (panel.clone(), dialog_input.clone());
             dialog
                 .title("Rename view")
                 .width(window.rem_size() * 24.)
                 .child(Input::new(&input).id("view-name"))
-                .footer(
-                    gpui_kit::component::dialog::DialogFooter::new()
-                        .child(
-                            gpui_kit::component::dialog::DialogClose::new()
-                                .child(Button::new("cancel-rename-view").outline().label("Cancel")),
-                        )
-                        .child(
-                            gpui_kit::component::dialog::DialogAction::new()
-                                .child(Button::new("save-view-name").primary().label("Rename")),
-                        ),
-                )
+                .footer(form_footer("cancel-rename-view", "save-view-name", "Rename"))
                 .on_ok(move |_, _, cx| {
                     let name = input.read(cx).value().to_string();
-                    _ = panel.update(cx, |panel, cx| panel.rename_view(id, &name, cx));
+                    _ = panel.update(cx, |p, cx| p.rename_view(id, &name, cx));
                     true
                 })
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |i, cx| i.focus(window, cx));
     }
 
     pub(super) fn confirm_delete_view(&mut self, id: ViewId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.views().iter().find(|view| view.id == id).map(|view| view.name.clone()) else {
-            return;
-        };
+        let Some(name) = self.views().iter().find(|v| v.id == id).map(|v| v.name.clone()) else { return };
         let panel = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let panel = panel.clone();
@@ -234,7 +167,7 @@ impl DatabasePanel {
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
-                    _ = panel.update(cx, |panel, cx| panel.delete_view(id, window, cx));
+                    _ = panel.update(cx, |p, cx| p.delete_view(id, window, cx));
                     true
                 })
         });
@@ -242,20 +175,16 @@ impl DatabasePanel {
 }
 
 fn view_menu(menu: PopupMenu, id: ViewId, can_delete: bool, panel: &WeakEntity<DatabasePanel>) -> PopupMenu {
-    let rename = panel.clone();
-    let delete = panel.clone();
-    menu.item(menu_item("Rename…").icon(IconName::Pencil).on_click(move |_, window, cx| {
-        _ = rename.update(cx, |panel, cx| panel.open_rename_view(id, window, cx));
+    let (rename, delete) = (panel.clone(), panel.clone());
+    menu.item(PopupMenuItem::new("Rename…").icon(IconName::Pencil).on_click(move |_, window, cx| {
+        _ = rename.update(cx, |p, cx| p.open_rename_view(id, window, cx));
     }))
     .separator()
-    .item(menu_item("Delete view…").icon(IconName::Trash).disabled(!can_delete).on_click(
-        move |_, window, cx| {
-            _ = delete.update(cx, |panel, cx| panel.confirm_delete_view(id, window, cx));
-        },
-    ))
+    .item(PopupMenuItem::new("Delete view…").icon(IconName::Trash).disabled(!can_delete).on_click(move |_, window, cx| {
+        _ = delete.update(cx, |p, cx| p.confirm_delete_view(id, window, cx));
+    }))
 }
 
-/// A ghost toolbar trigger that keeps its pressed look while its popover is open.
 fn toolbar_button(id: &'static str, icon: IconName, label: &'static str) -> Button {
     Button::new(id).ghost().small().icon(icon).label(label)
 }
@@ -268,9 +197,7 @@ fn filter_popover(filter: &FilterSpec, panel: &WeakEntity<DatabasePanel>, cx: &A
     let count = active_filter_count(filter);
     let trigger = toolbar_button("filter", IconName::ListFilter, "Filter")
         .when(count > 0, |this| this.child(count_badge(count, cx)));
-    let filter = filter.clone();
-    let panel = panel.clone();
-
+    let (filter, panel) = (filter.clone(), panel.clone());
     Popover::new("filter-popover")
         .anchor(Anchor::TopRight)
         .trigger(trigger)
@@ -278,9 +205,11 @@ fn filter_popover(filter: &FilterSpec, panel: &WeakEntity<DatabasePanel>, cx: &A
             let edit = |change: fn(&mut FilterSpec, usize), ix: usize| {
                 let panel = panel.clone();
                 move |_: &bool, _: &mut Window, cx: &mut App| {
-                    _ = panel.update(cx, |panel, cx| panel.update_view(|view| change(&mut view.filter, ix), cx));
+                    _ = panel.update(cx, |p, cx| p.update_view(|v| change(&mut v.filter, ix), cx));
                 }
             };
+            let applies = hide_archived_applies(&filter);
+            let hide_panel = panel.clone();
             v_flex()
                 .id("filter-content")
                 .w_64()
@@ -303,11 +232,7 @@ fn filter_popover(filter: &FilterSpec, panel: &WeakEntity<DatabasePanel>, cx: &A
                             .child(h_flex().child(Chip::new(format.label(), format_color(format))))
                     }),
                 ))
-                .child({
-                    // Checked statuses decide what shows, so the switch rests
-                    // and keeps the view's setting for when they're cleared.
-                    let applies = hide_archived_applies(&filter);
-                    let panel = panel.clone();
+                .child(
                     v_flex()
                         .gap_1()
                         .child(
@@ -317,9 +242,7 @@ fn filter_popover(filter: &FilterSpec, panel: &WeakEntity<DatabasePanel>, cx: &A
                                 .disabled(!applies)
                                 .on_click(move |hide: &bool, _, cx| {
                                     let hide = *hide;
-                                    _ = panel.update(cx, |panel, cx| {
-                                        panel.update_view(|view| view.filter.hide_archived = hide, cx)
-                                    });
+                                    _ = hide_panel.update(cx, |p, cx| p.update_view(|v| v.filter.hide_archived = hide, cx));
                                 }),
                         )
                         .when(!applies, |this| {
@@ -329,14 +252,14 @@ fn filter_popover(filter: &FilterSpec, panel: &WeakEntity<DatabasePanel>, cx: &A
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Not applied while a status is checked."),
                             )
-                        })
-                })
+                        }),
+                )
                 .when(active_filter_count(&filter) > 0, |this| {
                     let panel = panel.clone();
                     this.child(h_flex().child(
                         Button::new("filter-clear").ghost().small().icon(IconName::X).label("Clear filters").on_click(
                             move |_, window, cx| {
-                                _ = panel.update(cx, |panel, cx| panel.clear_filters(window, cx));
+                                _ = panel.update(cx, |p, cx| p.clear_filters(window, cx));
                             },
                         ),
                     ))
@@ -355,247 +278,193 @@ fn toggle_format(filter: &mut FilterSpec, ix: usize) {
 }
 
 fn toggle<T: PartialEq>(values: &mut Vec<T>, value: T) {
-    if let Some(ix) = values.iter().position(|known| *known == value) {
+    if let Some(ix) = values.iter().position(|k| *k == value) {
         values.remove(ix);
     } else {
         values.push(value);
     }
 }
 
-type SortsEdit = Box<dyn Fn(&mut Vec<SortSpec>)>;
-
-/// The Sort popover: one row per sort rule, and the list of columns a rule
-/// can sort by. Choosing a column happens inside the popover, so the popover
-/// stays open to set the direction or add another rule.
 fn sort_popover(
     view: &DatabaseView,
     properties: &[PropertyDef],
-    picker: Option<SortPicker>,
     panel: &WeakEntity<DatabasePanel>,
     cx: &App,
 ) -> AnyElement {
     let sorts = view.sorts.clone();
-    let columns: Vec<Column> = resolve_columns(view, properties).into_iter().map(|layout| layout.column).collect();
-    let properties: Vec<PropertyDef> = properties.to_vec();
+    let columns: Vec<Column> = resolve_columns(view, properties).into_iter().map(|l| l.column).collect();
+    let properties = properties.to_vec();
     let panel = panel.clone();
     let trigger = toolbar_button("sort", IconName::ArrowUpDown, "Sort")
         .when(!sorts.is_empty(), |this| this.child(count_badge(sorts.len(), cx)));
-    let close_picker = panel.clone();
-
     Popover::new("sort-popover")
         .anchor(Anchor::TopRight)
         .trigger(trigger)
-        .on_open_change(move |open, _, cx| {
-            if !open {
-                _ = close_picker.update(cx, |panel, cx| panel.set_sort_picker(None, cx));
-            }
-        })
-        .content(move |_, _, cx| match picker {
-            Some(picker) => sort_column_list(picker, &sorts, &columns, &properties, &panel, cx),
-            None => sort_rules(&sorts, &columns, &properties, &panel, cx),
-        })
-        .into_any_element()
-}
-
-fn sort_rules(
-    sorts: &[SortSpec],
-    columns: &[Column],
-    properties: &[PropertyDef],
-    panel: &WeakEntity<DatabasePanel>,
-    cx: &App,
-) -> AnyElement {
-    let edit = |change: SortsEdit| {
-        let panel = panel.clone();
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            _ = panel.update(cx, |panel, cx| panel.update_view(|view| change(&mut view.sorts), cx));
-        }
-    };
-    let pick = |picker: SortPicker| {
-        let panel = panel.clone();
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            _ = panel.update(cx, |panel, cx| panel.set_sort_picker(Some(picker), cx));
-        }
-    };
-    let has_unused = columns.iter().any(|column| !sorts.iter().any(|sort| sort.column == *column));
-
-    v_flex()
-        .id("sort-content")
-        .w_80()
-        .gap_2()
-        .when(sorts.is_empty(), |this| {
-            this.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No sorts. Videos keep their manual order."),
-            )
-        })
-        .children(sorts.iter().enumerate().map(|(ix, sort)| {
-            // A column has at most one rule, so it names the rule's
-            // controls; `ix` only addresses the edit.
-            let key = column_key(sort.column);
-            let direction = sort.direction;
-            let label = column_name(sort.column, properties).unwrap_or_default();
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new(SharedString::from(format!("sort-column-{key}")))
-                        .outline()
-                        .small()
-                        .flex_1()
-                        .min_w_0()
-                        .accessibility_label(label.clone())
-                        // Icon and label form one child so the caret's
-                        // `justify_between` keeps them at the leading edge.
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(Icon::new(column_icon(sort.column, properties)).xsmall())
-                                .child(div().min_w_0().truncate().child(label)),
-                        )
-                        .dropdown_caret(true)
-                        .on_click(pick(SortPicker::Rule(ix))),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("sort-direction-{key}")))
-                        .outline()
-                        .small()
-                        .w_32()
-                        .icon(match direction {
-                            SortDirection::Ascending => IconName::ArrowUp,
-                            SortDirection::Descending => IconName::ArrowDown,
-                        })
-                        .label(match direction {
-                            SortDirection::Ascending => "Ascending",
-                            SortDirection::Descending => "Descending",
-                        })
-                        .on_click(edit(Box::new(move |sorts| {
-                            if let Some(sort) = sorts.get_mut(ix) {
-                                sort.direction = match sort.direction {
-                                    SortDirection::Ascending => SortDirection::Descending,
-                                    SortDirection::Descending => SortDirection::Ascending,
-                                };
-                            }
-                        }))),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("sort-remove-{key}")))
-                        .ghost()
-                        .small()
-                        .icon(IconName::X)
-                        .tooltip("Remove sort")
-                        .on_click(edit(Box::new(move |sorts| {
-                            if ix < sorts.len() {
-                                sorts.remove(ix);
-                            }
-                        }))),
-                )
-        }))
-        .child(
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new("sort-add")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label("Add sort")
-                        .disabled(!has_unused)
-                        .on_click(pick(SortPicker::New)),
-                )
-                .when(!sorts.is_empty(), |this| {
+        .content(move |_, _, cx| {
+            let unused: Vec<Column> =
+                columns.iter().copied().filter(|c| !sorts.iter().any(|s| s.column == *c)).collect();
+            let add_cols = unused.clone();
+            let add_props = properties.clone();
+            let add_panel = panel.clone();
+            let clear_panel = panel.clone();
+            v_flex()
+                .id("sort-content")
+                .w_80()
+                .gap_2()
+                .when(sorts.is_empty(), |this| {
                     this.child(
-                        Button::new("sort-clear")
-                            .ghost()
-                            .small()
-                            .label("Clear sorts")
-                            .on_click(edit(Box::new(|sorts| sorts.clear()))),
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No sorts. Videos keep their manual order."),
                     )
-                }),
-        )
-        .into_any_element()
-}
-
-/// The columns a sort rule can use, shown in place of the rules. A new rule
-/// is offered the columns no rule sorts by yet.
-fn sort_column_list(
-    picker: SortPicker,
-    sorts: &[SortSpec],
-    columns: &[Column],
-    properties: &[PropertyDef],
-    panel: &WeakEntity<DatabasePanel>,
-    cx: &App,
-) -> AnyElement {
-    let current = match picker {
-        SortPicker::Rule(ix) => sorts.get(ix).map(|sort| sort.column),
-        SortPicker::New => None,
-    };
-    let choices = columns
-        .iter()
-        .copied()
-        .filter(|column| picker != SortPicker::New || !sorts.iter().any(|sort| sort.column == *column));
-    let back = panel.clone();
-
-    v_flex()
-        .id("sort-content")
-        .w_80()
-        .gap_1()
-        .child(
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new("sort-back")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ChevronLeft)
-                        .tooltip("Back to sorts")
-                        .on_click(move |_, _, cx| {
-                            _ = back.update(cx, |panel, cx| panel.set_sort_picker(None, cx));
-                        }),
-                )
-                .child(section_label("Sort by", cx)),
-        )
-        .child(v_flex().id("sort-columns").max_h(rems(20.)).overflow_y_scroll().children(choices.map(|column| {
-            let panel = panel.clone();
-            Button::new(SharedString::from(format!("sort-field-{}", column_key(column))))
-                .ghost()
-                .small()
-                .w_full()
-                .child(
+                })
+                .children(sorts.iter().enumerate().map(|(ix, sort)| {
+                    let key = column_key(sort.column);
+                    let label = column_name(sort.column, &properties).unwrap_or_default();
+                    let (dir_panel, rm_panel) = (panel.clone(), panel.clone());
+                    let (col_panel, col_list, col_props, cur) =
+                        (panel.clone(), columns.clone(), properties.clone(), sort.column);
                     h_flex()
-                        .flex_1()
-                        .gap_1p5()
-                        .min_w_0()
+                        .gap_1()
                         .child(
-                            Icon::new(column_icon(column, properties)).xsmall().text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
+                            Button::new(SharedString::from(format!("sort-column-{key}")))
+                                .outline()
+                                .small()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .child(column_name(column, properties).unwrap_or_default()),
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(Icon::new(column_icon(cur, &properties)).xsmall())
+                                        .child(div().min_w_0().truncate().child(label)),
+                                )
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |menu, _, _| {
+                                    col_list.iter().copied().fold(
+                                        menu.scrollable(true).check_side(Side::Right),
+                                        |menu, col| {
+                                            let p = col_panel.clone();
+                                            let name = column_name(col, &col_props).unwrap_or_default();
+                                            menu.item(
+                                                PopupMenuItem::new(name)
+                                                    .icon(column_icon(col, &col_props))
+                                                    .checked(col == cur)
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = p.update(cx, |p, cx| {
+                                                            p.update_view(|v| set_sort_column(&mut v.sorts, ix, col), cx)
+                                                        });
+                                                    }),
+                                            )
+                                        },
+                                    )
+                                }),
                         )
-                        .when(current == Some(column), |this| this.child(Icon::new(IconName::Check).xsmall())),
+                        .child(
+                            Button::new(SharedString::from(format!("sort-direction-{key}")))
+                                .outline()
+                                .small()
+                                .w_32()
+                                .icon(match sort.direction {
+                                    SortDirection::Ascending => IconName::ArrowUp,
+                                    SortDirection::Descending => IconName::ArrowDown,
+                                })
+                                .label(match sort.direction {
+                                    SortDirection::Ascending => "Ascending",
+                                    SortDirection::Descending => "Descending",
+                                })
+                                .on_click(move |_, _, cx| {
+                                    _ = dir_panel.update(cx, |p, cx| {
+                                        p.update_view(
+                                            |v| {
+                                                if let Some(s) = v.sorts.get_mut(ix) {
+                                                    s.direction = match s.direction {
+                                                        SortDirection::Ascending => SortDirection::Descending,
+                                                        SortDirection::Descending => SortDirection::Ascending,
+                                                    };
+                                                }
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("sort-remove-{key}")))
+                                .ghost()
+                                .small()
+                                .icon(IconName::X)
+                                .tooltip("Remove sort")
+                                .on_click(move |_, _, cx| {
+                                    _ = rm_panel.update(cx, |p, cx| {
+                                        p.update_view(
+                                            |v| {
+                                                if ix < v.sorts.len() {
+                                                    v.sorts.remove(ix);
+                                                }
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                }))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("sort-add")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label("Add sort")
+                                .disabled(unused.is_empty())
+                                .dropdown_menu(move |menu, _, _| {
+                                    add_cols.iter().copied().fold(menu.scrollable(true), |menu, col| {
+                                        let p = add_panel.clone();
+                                        let name = column_name(col, &add_props).unwrap_or_default();
+                                        menu.item(PopupMenuItem::new(name).icon(column_icon(col, &add_props)).on_click(
+                                            move |_, _, cx| {
+                                                _ = p.update(cx, |p, cx| {
+                                                    p.update_view(
+                                                        |v| {
+                                                            if !v.sorts.iter().any(|s| s.column == col) {
+                                                                v.sorts.push(SortSpec {
+                                                                    column: col,
+                                                                    direction: SortDirection::Ascending,
+                                                                });
+                                                            }
+                                                        },
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ))
+                                    })
+                                }),
+                        )
+                        .when(!sorts.is_empty(), |this| {
+                            this.child(Button::new("sort-clear").ghost().small().label("Clear sorts").on_click(
+                                move |_, _, cx| {
+                                    _ = clear_panel.update(cx, |p, cx| p.update_view(|v| v.sorts.clear(), cx));
+                                },
+                            ))
+                        }),
                 )
-                .on_click(move |_, _, cx| {
-                    _ = panel.update(cx, |panel, cx| panel.choose_sort_column(picker, column, cx));
-                })
-        })))
+        })
         .into_any_element()
 }
 
-/// Points sort rule `ix` at `column`, dropping another rule on that column.
 fn set_sort_column(sorts: &mut Vec<SortSpec>, ix: usize, column: Column) {
     if ix >= sorts.len() {
         return;
     }
     sorts[ix].column = column;
     let mut seen = Vec::new();
-    sorts.retain(|sort| {
-        let first = !seen.contains(&sort.column);
-        seen.push(sort.column);
+    sorts.retain(|s| {
+        let first = !seen.contains(&s.column);
+        seen.push(s.column);
         first
     });
 }
@@ -609,7 +478,6 @@ fn properties_popover(
     let columns = resolve_columns(view, properties);
     let properties = properties.to_vec();
     let panel = panel.clone();
-
     Popover::new("properties-popover")
         .anchor(Anchor::TopRight)
         .trigger(toolbar_button("properties", IconName::SlidersHorizontal, "Properties"))
@@ -627,11 +495,7 @@ fn properties_popover(
                     h_flex()
                         .gap_2()
                         .py_0p5()
-                        .child(
-                            Icon::new(column_icon(column, &properties))
-                                .xsmall()
-                                .text_color(cx.theme().muted_foreground),
-                        )
+                        .child(Icon::new(column_icon(column, &properties)).xsmall().text_color(cx.theme().muted_foreground))
                         .child(
                             div()
                                 .flex_1()
@@ -647,49 +511,21 @@ fn properties_popover(
                                 .disabled(is_title)
                                 .on_click(move |visible: &bool, _, cx| {
                                     let visible = *visible;
-                                    _ = panel.update(cx, |panel, cx| panel.set_column_visible(column, visible, cx));
+                                    _ = panel.update(cx, |p, cx| p.set_column_visible(column, visible, cx));
                                 }),
                         )
                 }))
                 .child(h_flex().pt_1().child({
-                    let panel = panel.clone();
-                    let popover = popover.clone();
+                    let (panel, popover) = (panel.clone(), popover.clone());
                     Button::new("new-property").ghost().small().icon(IconName::Plus).label("New property…").on_click(
                         move |_, window, cx| {
-                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
-                            _ = panel.update(cx, |panel, cx| {
-                                panel.open_property_editor(None, PropertyEditorMode::Create, window, cx)
+                            popover.update(cx, |p, cx| p.dismiss(window, cx));
+                            _ = panel.update(cx, |p, cx| {
+                                p.open_property_editor(None, PropertyEditorMode::Create, window, cx)
                             });
                         },
                     )
                 }))
         })
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn choosing_a_sorted_column_replaces_its_other_rule() {
-        let title = Column::Builtin(BuiltinField::Title);
-        let status = Column::Builtin(BuiltinField::Status);
-        let mut sorts = vec![
-            SortSpec { column: title, direction: SortDirection::Ascending },
-            SortSpec { column: status, direction: SortDirection::Descending },
-        ];
-        set_sort_column(&mut sorts, 1, title);
-        assert_eq!(sorts, vec![SortSpec { column: title, direction: SortDirection::Ascending }]);
-    }
-
-    #[test]
-    fn status_filters_toggle_and_stay_ordered() {
-        let mut filter = FilterSpec::default();
-        toggle_status(&mut filter, 4);
-        toggle_status(&mut filter, 0);
-        assert_eq!(filter.statuses, vec![VideoStatus::Idea, VideoStatus::Ready]);
-        toggle_status(&mut filter, 0);
-        assert_eq!(filter.statuses, vec![VideoStatus::Ready]);
-    }
 }

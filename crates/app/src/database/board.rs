@@ -1,5 +1,4 @@
-//! The board view: one column per status, cards dragged between and within
-//! columns.
+//! The board view: one column per status, cards dragged between and within columns.
 
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
@@ -9,9 +8,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, InteractiveElementExt as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, DispatchPhase, FontWeight, InteractiveElement as _, IntoElement,
-    MouseMoveEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, canvas, div,
+    AnyElement, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use rushes_core::{VideoId, VideoRow, VideoStatus};
 
@@ -21,9 +19,8 @@ use super::format;
 use super::panel::{BOARD_CARD_CONTEXT, DatabasePanel, OpenSelected};
 use super::query::status_visible;
 use super::table::{element_id, render_empty_state, video_menu};
-use crate::ui::{KeyboardFocus as _, PAGE_INSET, video_icon};
+use crate::ui::{KeyboardFocus as _, PAGE_INSET, display_title, video_icon};
 
-/// The payload of a card being dragged.
 #[derive(Clone)]
 pub(crate) struct DraggedCard {
     video: VideoId,
@@ -51,33 +48,8 @@ impl Render for DraggedCard {
     }
 }
 
-/// Draws the board again on the next mouse move, wherever it goes. A dropped card
-/// is a new element under the pointer: GPUI draws it hovered but only notices the
-/// pointer leaving once it has moved over the card, so a pointer that leaves in one
-/// move would leave the card highlighted.
-fn redraw_on_next_move(cx: &mut Context<DatabasePanel>) -> impl IntoElement {
-    let panel = cx.weak_entity();
-    canvas(
-        |_, _, _| {},
-        move |_, _, window, _| {
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture {
-                    _ = panel.update(cx, |panel, cx| {
-                        panel.card_dropped = false;
-                        cx.notify();
-                    });
-                }
-            });
-        },
-    )
-    .absolute()
-    .size_0()
-}
-
 impl DatabasePanel {
     pub(super) fn render_board(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // Empty columns would read as an empty board even when the search, the
-        // filters or "Hide archived" hide every card, so say why, as the table does.
         if self.shown_rows().next().is_none() {
             return render_empty_state(self.empty_reason(cx), &cx.weak_entity());
         }
@@ -86,11 +58,7 @@ impl DatabasePanel {
         };
         let now = Utc::now();
         let statuses: Vec<VideoStatus> =
-            VideoStatus::ALL.into_iter().filter(|status| status_visible(*status, &view.filter)).collect();
-
-        // The columns' row keeps its full width, so the board knows how far it
-        // scrolls; a row sized to the board would leave nothing to scroll. The
-        // wheel alone scrolls a column, not the board under it.
+            VideoStatus::ALL.into_iter().filter(|s| status_visible(*s, &view.filter)).collect();
         let columns = h_flex()
             .id("board")
             .size_full()
@@ -99,12 +67,10 @@ impl DatabasePanel {
             .track_scroll(&self.board_scroll)
             .child(h_flex().flex_none().h_full().items_stretch().gap_3().px(PAGE_INSET).pb_4().children(
                 statuses.into_iter().map(|status| {
-                    let cards: Vec<&VideoRow> = self.shown_rows().filter(|row| row.video.status == status).collect();
+                    let cards: Vec<&VideoRow> = self.shown_rows().filter(|r| r.video.status == status).collect();
                     self.render_board_column(status, &cards, now, window, cx)
                 }),
             ));
-
-        // The scrollbar sits outside the scrolled row, which would carry it away.
         div()
             .relative()
             .flex_1()
@@ -112,7 +78,6 @@ impl DatabasePanel {
             .w_full()
             .child(columns)
             .horizontal_scrollbar(&self.board_scroll)
-            .when(self.card_dropped, |this| this.child(redraw_on_next_move(cx)))
             .into_any_element()
     }
 
@@ -130,12 +95,10 @@ impl DatabasePanel {
             Button::new(SharedString::from(format!("{id}-{status_key}")))
                 .ghost()
                 .small()
-                .accessibility_label(format!("New {} video", status.label().to_lowercase()))
+                .accessibility_label(format!("New {} video", status_key))
                 .on_click(cx.listener(move |this, _, _, cx| this.create_video(Some(status), cx)))
         };
         let add_button = new_in_column("board-add", cx).icon(IconName::Plus).tooltip("New video…");
-        // A child instead of a label, so the content lines up with the cards'
-        // leading edge rather than centering in the column.
         let new_button = new_in_column("board-new", cx).w_full().child(
             h_flex()
                 .flex_1()
@@ -146,11 +109,9 @@ impl DatabasePanel {
                 .child("New video…"),
         );
         let card_elements: Vec<AnyElement> =
-            cards.iter().map(|row| self.render_card(row, status, now, window, cx)).collect();
-
+            cards.iter().map(|r| self.render_card(r, status, now, window, cx)).collect();
         v_flex()
             .id(SharedString::from(format!("board-column-{status_key}")))
-            .test_support()
             .w_64()
             .flex_shrink_0()
             .min_h_0()
@@ -176,7 +137,6 @@ impl DatabasePanel {
                     .gap_1()
                     .drag_over::<DraggedCard>(|style, _, _, cx| style.bg(cx.theme().drop_target.opacity(0.35)))
                     .on_drop(cx.listener(move |this, card: &DraggedCard, _, cx| {
-                        this.card_dropped = true;
                         this.move_card(card.video, status, None, cx);
                     }))
                     .children(card_elements)
@@ -198,19 +158,16 @@ impl DatabasePanel {
         let today = format::local_day(now);
         let video = &row.video;
         let id = video.id;
-        let title = video.title.trim();
         let dragged = DraggedCard {
             video: id,
-            title: if title.is_empty() { "Untitled".into() } else { title.to_string().into() },
+            title: display_title(&video.title).to_owned().into(),
             icon: video.icon.clone().map(Into::into),
         };
         let panel = cx.weak_entity();
-        // A card is a Tab stop; Enter opens the video to write, as on a table row.
         let focus = window
             .use_keyed_state(element_id("card-focus", id), cx, |_, cx| cx.focus_handle().tab_stop(true))
             .read(cx)
             .clone();
-
         let meta = h_flex()
             .gap_3()
             .text_xs()
@@ -220,39 +177,25 @@ impl DatabasePanel {
             })
             .when(row.script_words > 0, |this| {
                 this.child(
-                    h_flex()
-                        .gap_1()
-                        .child(muted_icon(IconName::FileText, cx))
-                        .child(format::runtime(row.script_seconds)),
+                    h_flex().gap_1().child(muted_icon(IconName::FileText, cx)).child(format::runtime(row.script_seconds)),
                 )
             });
         let has_meta = video.publish_date.is_some() || row.script_words > 0;
-        // The same derived states as the table: a finished cut and a video on
-        // YouTube are not hidden by a later failed or cancelled attempt.
         let edit = row.edit_status();
         let youtube = row.youtube_state();
         let left_youtube = row.left_youtube();
         let scheduled = format::is_scheduled(video.publish.publish_at, now);
         let has_pipeline = edit.is_some() || youtube.is_some() || left_youtube;
 
-        // The transparent top border is the drop indicator's slot, so showing
-        // it does not move the card.
         div()
             .id(element_id("card-slot", id))
-            .test_support()
             .border_t_2()
             .border_color(cx.theme().transparent)
             .drag_over::<DraggedCard>(|style, _, _, cx| style.border_color(cx.theme().drag_border))
-            .on_drop(cx.listener(move |this, card: &DraggedCard, _, cx| {
-                this.card_dropped = true;
-                this.move_card(card.video, status, Some(id), cx);
-            }))
+            .on_drop(cx.listener(move |this, card: &DraggedCard, _, cx| this.move_card(card.video, status, Some(id), cx)))
             .child(
                 v_flex()
                     .id(element_id("card", id))
-                    .test_support()
-                    // A click or drag doesn't take the keyboard: the ring would make a
-                    // dropped card look selected.
                     .keyboard_focus(&focus, window, cx)
                     .key_context(BOARD_CARD_CONTEXT)
                     .on_action(cx.listener(move |this, _: &OpenSelected, _, cx| this.open_script(id, cx)))
@@ -275,10 +218,11 @@ impl DatabasePanel {
                             .font_weight(FontWeight::MEDIUM)
                             .child(video_icon(video.icon.as_deref()))
                             .child(div().min_w_0().line_clamp(2).text_ellipsis().map(|this| {
-                                if title.is_empty() {
+                                let t = video.title.trim();
+                                if t.is_empty() {
                                     this.text_color(cx.theme().muted_foreground).child("Untitled")
                                 } else {
-                                    this.child(title.to_string())
+                                    this.child(t.to_owned())
                                 }
                             })),
                     )
@@ -287,7 +231,7 @@ impl DatabasePanel {
                             .flex_wrap()
                             .gap_1()
                             .child(Chip::new(video.format.label(), format_color(video.format)))
-                            .children(video.tags.iter().map(|tag| Chip::new(tag.clone(), free_tag_color(tag)))),
+                            .children(video.tags.iter().map(|t| Chip::new(t.clone(), free_tag_color(t)))),
                     )
                     .when(has_meta, |this| this.child(meta))
                     .when(has_pipeline, |this| {
@@ -296,9 +240,7 @@ impl DatabasePanel {
                                 .flex_wrap()
                                 .gap_1()
                                 .when_some(edit, |this, run| {
-                                    this.child(
-                                        Chip::new(format!("Edit: {}", run.label()), run_status_color(run)).dot(true),
-                                    )
+                                    this.child(Chip::new(format!("Edit: {}", run.label()), run_status_color(run)).dot(true))
                                 })
                                 .when_some(youtube, |this, state| {
                                     this.child(

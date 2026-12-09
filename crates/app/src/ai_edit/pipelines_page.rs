@@ -12,22 +12,20 @@ use gpui_kit::{
 };
 use rushes_core::{PipelineRun, RunStatus};
 
-use super::format;
 use super::service::PipelineService;
+use super::{format_cost, format_elapsed};
 use crate::database::Chip;
 use crate::database::colors::run_status_color;
 use crate::route::{Route, VideoTab};
 use crate::state::AppState;
 use crate::ui::{
-    CollectionTable, EmptyState, PageHeader, TableColumn, TableRowButton, format_when, page_frame, video_icon,
+    CollectionTable, EmptyState, PageHeader, TableColumn, TableRowButton, display_title, format_when, page_frame,
+    video_icon,
 };
 
-/// The AI edits page: runs across all videos, newest first. A row opens the
-/// video's "Footage & AI edit" tab with that run selected. Owns its scrolling.
 pub struct PipelinesPage {
     service: Entity<PipelineService>,
     state: Entity<AppState>,
-    /// Redraws once a second while an agent works, for its running time.
     ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -44,7 +42,7 @@ impl PipelinesPage {
     }
 
     fn sync_ticker(&mut self, cx: &mut Context<Self>) {
-        let live = self.service.read(cx).runs().iter().any(|run| self.service.read(cx).live_phase(run.id).is_some());
+        let live = self.service.read(cx).runs().iter().any(|r| self.service.read(cx).live_phase(r.id).is_some());
         if live && self.ticker.is_none() {
             self.ticker = Some(cx.spawn(async move |this, cx| {
                 loop {
@@ -62,28 +60,24 @@ impl PipelinesPage {
 
     fn open(&mut self, run: &PipelineRun, cx: &mut Context<Self>) {
         let (id, video_id) = (run.id, run.video_id);
-        self.service.update(cx, |service, cx| service.reveal_run(id, cx));
-        // The tab opens on its content rather than on the page header.
-        crate::video_page::open_tab_at_top(video_id, VideoTab::Footage, cx);
+        self.service.update(cx, |s, cx| s.reveal_run(id, cx));
+        self.state.update(cx, |s, cx| s.open_video(video_id, VideoTab::Footage, cx));
     }
 
     fn render_row(&self, run: &PipelineRun, cx: &mut Context<Self>) -> TableRowButton {
         let state = self.state.read(cx);
         let video = state.video(run.video_id);
-        let title = video.map_or("Deleted video".to_owned(), |video| {
-            if video.title.trim().is_empty() { "Untitled".to_owned() } else { video.title.clone() }
-        });
-        let icon = video.and_then(|video| video.icon.clone());
+        let title = video.map_or("Deleted video", |v| display_title(&v.title)).to_owned();
+        let icon = video.and_then(|v| v.icon.clone());
         let agent_time = self.service.read(cx).agent_time(run.id, cx);
         let muted = cx.theme().muted_foreground;
         let page = cx.weak_entity();
-        let label = format!("{title}, {}", run.status.label());
-        let [video_column, status, started, agent_time_column, cost] = COLUMNS;
+        let [video_col, status, started, time_col, cost] = COLUMNS;
         let opened = run.clone();
 
-        TableRowButton::new(ElementId::Name(format!("pipeline-run-{}", run.id).into()), label)
+        TableRowButton::new(ElementId::Name(format!("pipeline-run-{}", run.id).into()), format!("{title}, {}", run.status.label()))
             .cell(
-                video_column,
+                video_col,
                 h_flex()
                     .min_w_0()
                     .gap_1p5()
@@ -93,16 +87,16 @@ impl PipelinesPage {
             .cell(status, Chip::new(run.status.label(), run_status_color(run.status)).dot(true))
             .cell(started, div().truncate().text_color(muted).child(format_when(run.created_at, Local::now())))
             .cell(
-                agent_time_column,
+                time_col,
                 div().text_color(muted).child(match agent_time {
                     _ if run.status == RunStatus::Queued => "—".to_owned(),
-                    time if !time.is_zero() && time < Duration::from_secs(1) => "<1s".to_owned(),
-                    time => format::elapsed(time),
+                    t if !t.is_zero() && t < Duration::from_secs(1) => "<1s".to_owned(),
+                    t => format_elapsed(t),
                 }),
             )
-            .cell(cost, div().text_color(muted).child(run.cost_usd.map_or("—".to_owned(), format::cost)))
+            .cell(cost, div().text_color(muted).child(run.cost_usd.map_or("—".to_owned(), format_cost)))
             .on_open(move |_, cx| {
-                _ = page.update(cx, |page, cx| page.open(&opened, cx));
+                _ = page.update(cx, |p, cx| p.open(&opened, cx));
             })
     }
 
@@ -119,12 +113,11 @@ impl PipelinesPage {
                 .outline()
                 .small()
                 .label("Go to videos")
-                .on_click(move |_, _, cx| state.update(cx, |state, cx| state.navigate(Route::default(), cx))),
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.navigate(Route::default(), cx))),
         )
     }
 }
 
-/// Video, status, started, how long the agent worked and cost.
 const COLUMNS: [TableColumn; 5] = [
     TableColumn::fill("Video"),
     TableColumn::fixed("Status", Rems(9.)),
@@ -135,13 +128,10 @@ const COLUMNS: [TableColumn; 5] = [
 
 impl Render for PipelinesPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let runs: Vec<PipelineRun> = self.service.read(cx).runs().to_vec();
-        let working = runs.iter().filter(|run| run.status.is_active()).count();
-        let waiting = runs.iter().filter(|run| run.status == RunStatus::AwaitingApproval).count();
-        let mut summary = vec![match runs.len() {
-            1 => "1 edit".to_owned(),
-            count => format!("{count} edits"),
-        }];
+        let runs = self.service.read(cx).runs().to_vec();
+        let working = runs.iter().filter(|r| r.status.is_active()).count();
+        let waiting = runs.iter().filter(|r| r.status == RunStatus::AwaitingApproval).count();
+        let mut summary = vec![if runs.len() == 1 { "1 edit".to_owned() } else { format!("{} edits", runs.len()) }];
         if working > 0 {
             summary.push(format!("{working} running"));
         }
@@ -156,7 +146,7 @@ impl Render for PipelinesPage {
         let content = if runs.is_empty() {
             self.render_empty().into_any_element()
         } else {
-            let rows: Vec<TableRowButton> = runs.iter().map(|run| self.render_row(run, cx)).collect();
+            let rows: Vec<TableRowButton> = runs.iter().map(|r| self.render_row(r, cx)).collect();
             CollectionTable::new("pipelines-table", &COLUMNS).rows(rows).into_any_element()
         };
         page_frame(header, content).id("pipelines-page")

@@ -1,7 +1,5 @@
 //! The document editor entity: block state, keyboard behavior and commands.
-//! Presentation lives in [`render`].
 
-mod geometry;
 mod history;
 mod render;
 
@@ -15,61 +13,35 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
-    App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Point,
+    App, AppContext as _, Bounds, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Point,
     ScrollHandle, SharedString, Subscription, Window, point,
 };
 use rushes_core::{Block, BlockId, BlockKind, Document};
 
-use self::geometry::{CaretEnd, Geometry};
 use self::history::{DocumentHistory, Focus, Snapshot, Typing};
 use super::blocks::{self, Merge};
 use super::inline::{Marker, toggle_marker};
 use super::markdown::{Shortcut, detect_quote_marker, detect_shortcut, is_list, parse_pasted};
 use super::slash::{self, BlockType};
-use super::{
-    ClearBlockSelection, DeleteSelectedBlock, InsertParagraphBelow, OpenBlockMenu, SelectNextBlock,
-    SelectPreviousBlock, ToggleBold, ToggleCode, ToggleItalic,
-};
+use super::{OpenBlockMenu, ToggleBold, ToggleCode, ToggleItalic};
 
-/// Events a [`DocumentEditor`] emits to its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocumentEditorEvent {
-    /// Text or structure changed. Emitted for every edit; the owner decides
-    /// how to debounce saving.
     Changed,
-    /// The block with keyboard focus changed (`None` once focus leaves the
-    /// editor).
-    FocusChanged(Option<BlockId>),
 }
 
-/// Edits the blocks of one [`Document`].
-///
-/// The editor owns the document while it is shown: read the current state
-/// with [`Self::document`] and replace it with [`Self::set_document`]. Text
-/// inputs are created lazily for blocks that receive focus and are keyed by
-/// [`BlockId`], so reordering never resets a block's editing state.
 pub struct DocumentEditor {
     document: Document,
     inputs: HashMap<BlockId, BlockInput>,
-    /// Every edit, typing included, for Undo / Redo across blocks.
     history: DocumentHistory,
-    /// Block with keyboard focus: a text block whose input is focused or a
-    /// selected divider. Kept while a menu inside the editor takes focus.
     focused: Option<BlockId>,
-    /// Selected non-text block (a divider); the editor's own handle is focused.
-    selected: Option<BlockId>,
     slash: Option<SlashMenu>,
     block_menu: Option<BlockMenu>,
     drop_target: Option<DropTarget>,
-    /// Row under the pointer; only it shows the gutter buttons.
     hovered: Option<BlockId>,
-    /// Row measurements from the last frame, written during prepaint.
-    geometry: Rc<RefCell<Geometry>>,
-    /// The owner's scroll container, used to keep the caret in view.
+    row_bounds: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
+    pending_reveal: Rc<Cell<Option<(BlockId, bool)>>>,
     scroll_handle: Option<ScrollHandle>,
-    /// How much of that container's top the owner covers, e.g. with a pinned
-    /// header; the caret is kept in view below it.
-    covered_top: Rc<Cell<Pixels>>,
     focus_handle: FocusHandle,
     _focus_out: Subscription,
     _focus_root: Subscription,
@@ -80,15 +52,11 @@ struct BlockInput {
     _subscriptions: [Subscription; 2],
 }
 
-/// The slash command menu, open while the text after a typed `/` filters it.
 struct SlashMenu {
     block: BlockId,
-    /// Byte offset of the `/` in the block text.
     start: usize,
     query: String,
-    /// Index into the filtered block types.
     selected: usize,
-    /// Keeps the keyboard selection in view when the list scrolls.
     scroll: ScrollHandle,
 }
 
@@ -103,7 +71,6 @@ impl SlashMenu {
 
     fn select(&mut self, ix: usize) {
         self.selected = ix;
-        // The list's first child is its heading; show it with the first item.
         self.scroll.scroll_to_item(if ix == 0 { 0 } else { ix + 1 });
     }
 }
@@ -112,19 +79,16 @@ struct BlockMenu {
     block: BlockId,
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
-    /// Focus before the menu opened, restored when it is dismissed.
     restore_focus: Option<FocusHandle>,
     _subscription: Subscription,
 }
 
-/// Where a dragged block would land: before or after `block`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DropTarget {
     block: BlockId,
     after: bool,
 }
 
-/// Payload of a block drag started on its handle.
 #[derive(Clone)]
 struct DraggedBlock {
     id: BlockId,
@@ -152,41 +116,32 @@ impl DocumentEditor {
         let focus_handle = cx.focus_handle();
         let focus_out = cx.on_focus_out(&focus_handle, window, |this, _, _, cx| {
             this.slash = None;
-            this.selected = None;
-            this.set_focused(None, cx);
+            this.focused = None;
             cx.notify();
         });
-        // The editor itself takes focus for a selected divider, and for clicks
-        // between blocks, which leave no block focused.
-        let focus_root = cx.on_focus(&focus_handle, window, |this, _, cx| {
-            if this.selected.is_none() {
-                this.set_focused(None, cx);
-            }
+        let focus_root = cx.on_focus(&focus_handle, window, |this, _, _| {
+            this.focused = None;
         });
         Self {
             history: DocumentHistory::new(document.blocks.clone()),
             document,
             inputs: HashMap::new(),
             focused: None,
-            selected: None,
             slash: None,
             block_menu: None,
             drop_target: None,
             hovered: None,
-            geometry: Rc::default(),
+            row_bounds: Rc::default(),
+            pending_reveal: Rc::default(),
             scroll_handle: None,
-            covered_top: Rc::default(),
             focus_handle,
             _focus_out: focus_out,
             _focus_root: focus_root,
         }
     }
 
-    /// The document with every edit applied.
     pub fn document(&self, cx: &App) -> Document {
         let mut document = self.document.clone();
-        // Input events are delivered after the keystroke that caused them,
-        // so read the focused input directly in case one is still pending.
         if let Some(id) = self.focused
             && let Some(input) = self.inputs.get(&id)
             && let Some(block) = document.blocks.iter_mut().find(|block| block.id == id)
@@ -196,8 +151,6 @@ impl DocumentEditor {
         document
     }
 
-    /// Replaces the edited document, e.g. when the owner switches tabs.
-    /// Does not emit [`DocumentEditorEvent::Changed`].
     pub fn set_document(&mut self, document: Document, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.focus_handle.contains_focused(window, cx);
         self.history = DocumentHistory::new(document.blocks.clone());
@@ -206,57 +159,29 @@ impl DocumentEditor {
         self.slash = None;
         self.block_menu = None;
         self.drop_target = None;
-        self.selected = None;
-        self.set_focused(None, cx);
+        self.focused = None;
         if had_focus {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
     }
 
-    /// Shares the scroll handle of the container the editor is placed in, so
-    /// keyboard navigation and typing keep the focused block visible.
     pub fn set_scroll_handle(&mut self, handle: ScrollHandle) {
         self.scroll_handle = Some(handle);
     }
 
-    /// Shares how much of the scroll container's top the owner covers, e.g.
-    /// with a header pinned over it, so the focused block is kept below that.
-    pub fn set_covered_top(&mut self, covered_top: Rc<Cell<Pixels>>) {
-        self.covered_top = covered_top;
-    }
-
-    /// The block with keyboard focus, if the editor has focus.
-    pub fn focused_block(&self) -> Option<BlockId> {
-        self.focused
-    }
-
-    /// Puts the caret at the start of the first block.
     pub fn focus_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.document.blocks.first() {
+        match self.document.blocks.iter().find(|b| b.kind.has_text()) {
             Some(block) => self.focus_block(block.id, Caret::Start, window, cx),
             None => self.focus_end(window, cx),
         }
     }
 
-    /// Puts the caret at the end of the last block.
-    pub fn focus_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.document.blocks.last() {
-            Some(block) => self.focus_block(block.id, Caret::End, window, cx),
-            None => self.focus_end(window, cx),
-        }
-    }
-
-    /// Puts the caret at the start of block `id` and scrolls the block to the
-    /// top of the view; a divider is selected instead. Used to jump to an
-    /// outline heading.
     pub fn focus_block_start(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_block(id, Caret::Start, window, cx);
-        self.geometry.borrow_mut().request_reveal_at_top();
+        self.pending_reveal.set(Some((id, true)));
     }
 
-    /// Focuses a trailing empty paragraph, adding one unless the document
-    /// already ends with it. Used for clicks below the last block.
     pub fn focus_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let trailing = self
             .document
@@ -277,22 +202,17 @@ impl DocumentEditor {
         self.focus_block(id, Caret::Start, window, cx);
     }
 
-    /// A structural edit was made: records it for Undo and tells the owner.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.history.record(&self.document.blocks, self.caret(cx));
         cx.emit(DocumentEditorEvent::Changed);
         cx.notify();
     }
 
-    /// The focused block and the selection in it.
     fn caret(&self, cx: &App) -> Focus {
         let id = self.focused?;
         Some((id, self.inputs.get(&id).map_or(0..0, |input| input.state.read(cx).selected_range())))
     }
 
-    /// Keeps the history's caret where the user put it, so undoing the next
-    /// edit returns it there. Skipped while the focused input has text the
-    /// document has not seen yet: that caret belongs after the typing.
     fn track_caret(&mut self, cx: &App) {
         let caret = self.caret(cx);
         if let Some((id, _)) = caret
@@ -304,8 +224,6 @@ impl DocumentEditor {
         self.history.set_focus(caret);
     }
 
-    /// Undo for the whole document, typing included. The focused input's
-    /// own history is never used, so the two cannot disagree.
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         self.record_pending_text(cx);
@@ -322,8 +240,6 @@ impl DocumentEditor {
         }
     }
 
-    /// Records text the focused input holds whose change event has not
-    /// arrived yet, so Undo does not skip it.
     fn record_pending_text(&mut self, cx: &mut Context<Self>) {
         let blocks = self.document(cx).blocks;
         if blocks != self.document.blocks {
@@ -332,7 +248,6 @@ impl DocumentEditor {
         }
     }
 
-    /// Puts back the blocks of an undo or redo step, and the caret with them.
     fn restore(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let Snapshot { blocks, focus } = snapshot;
         self.document.blocks = Rc::unwrap_or_clone(blocks);
@@ -345,7 +260,6 @@ impl DocumentEditor {
         self.slash = None;
         self.block_menu = None;
         self.drop_target = None;
-        self.selected = None;
         let focus = focus
             .filter(|(id, _)| self.index(*id).is_some())
             .or_else(|| self.document.blocks.first().map(|block| (block.id, 0..0)));
@@ -365,18 +279,10 @@ impl DocumentEditor {
         cx.notify();
     }
 
-    fn set_focused(&mut self, id: Option<BlockId>, cx: &mut Context<Self>) {
-        if self.focused != id {
-            self.focused = id;
-            cx.emit(DocumentEditorEvent::FocusChanged(id));
-        }
-    }
-
     fn index(&self, id: BlockId) -> Option<usize> {
         blocks::position(&self.document.blocks, id)
     }
 
-    /// The focused text block and its input, when an input has focus.
     fn editing(&self, window: &Window, cx: &App) -> Option<(usize, Entity<TextareaState>)> {
         let id = self.focused?;
         let input = self.inputs.get(&id)?;
@@ -386,11 +292,9 @@ impl DocumentEditor {
         Some((self.index(id)?, input.state.clone()))
     }
 
-    /// The input of a text block, created on first use and synchronized
-    /// with the block's text and kind.
     fn input(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<TextareaState>> {
         let block = &self.document.blocks[self.index(id)?];
-        let placeholder = render::input_placeholder(block, self.document.blocks.len() == 1);
+        let placeholder: SharedString = render::placeholder_text(block, self.document.blocks.len() == 1).into();
         if let Some(input) = self.inputs.get(&id) {
             let text = block.text.clone();
             input.state.update(cx, |state, cx| {
@@ -412,7 +316,6 @@ impl DocumentEditor {
         let subscription = cx.subscribe_in(&state, window, move |this, state, event, window, cx| {
             this.on_input_event(id, state, event, window, cx)
         });
-        // The input notifies when its caret moves.
         let observer = cx.observe(&state, |this, _, cx| this.track_caret(cx));
         self.inputs.insert(id, BlockInput { state: state.clone(), _subscriptions: [subscription, observer] });
         Some(state)
@@ -422,7 +325,11 @@ impl DocumentEditor {
         let Some(ix) = self.index(id) else { return };
         let block = &self.document.blocks[ix];
         if !block.kind.has_text() {
-            self.select_block(id, window, cx);
+            self.slash = None;
+            self.focus_handle.focus(window, cx);
+            self.focused = Some(id);
+            self.request_reveal(id);
+            cx.notify();
             return;
         }
         let offset = match caret {
@@ -435,26 +342,15 @@ impl DocumentEditor {
             state.set_selected_range(offset..offset, cx);
             state.focus(window, cx);
         });
-        self.selected = None;
-        self.set_focused(Some(id), cx);
-        let end = match caret {
-            Caret::Start => Some(CaretEnd::Start),
-            Caret::End => Some(CaretEnd::End),
-            Caret::At(_) => None,
-        };
-        self.geometry.borrow_mut().request_reveal(end);
+        self.focused = Some(id);
+        self.request_reveal(id);
         cx.notify();
     }
 
-    fn select_block(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = Some(id);
-        self.slash = None;
-        self.focus_handle.focus(window, cx);
-        self.set_focused(Some(id), cx);
-        // After the edit that selected it, if any, is recorded.
-        cx.defer_in(window, |this, _, cx| this.track_caret(cx));
-        self.geometry.borrow_mut().request_reveal(None);
-        cx.notify();
+    fn request_reveal(&self, id: BlockId) {
+        if !matches!(self.pending_reveal.get(), Some((cur, true)) if cur == id) {
+            self.pending_reveal.set(Some((id, false)));
+        }
     }
 
     fn on_input_event(
@@ -468,8 +364,7 @@ impl DocumentEditor {
         match event {
             InputEvent::Change => self.on_text_changed(id, state, window, cx),
             InputEvent::Focus => {
-                self.selected = None;
-                self.set_focused(Some(id), cx);
+                self.focused = Some(id);
                 self.track_caret(cx);
                 cx.notify();
             }
@@ -500,19 +395,16 @@ impl DocumentEditor {
         }
         let previous = std::mem::replace(&mut self.document.blocks[ix].text, text);
         self.record_typing(ix, &previous, cursor);
-        self.geometry.borrow_mut().request_reveal(None);
+        self.request_reveal(id);
         self.update_slash(ix, &previous, cursor);
         let block = &self.document.blocks[ix];
         let shortcut = match block.kind {
             _ if self.slash.is_some() => None,
             BlockKind::Paragraph => detect_shortcut(&block.text, cursor),
-            // `> [!broll] ` typed in one go: the quote shortcut fires first.
             BlockKind::Quote => detect_quote_marker(&block.text, cursor),
             _ => None,
         };
         match shortcut {
-            // The typed marker stays a step of its own, so Undo first turns
-            // the block back into the text that was typed.
             Some(shortcut) => {
                 self.apply_shortcut(ix, shortcut, window, cx);
                 self.changed(cx);
@@ -524,9 +416,6 @@ impl DocumentEditor {
         }
     }
 
-    /// Records the text change just applied to block `ix`: a single typed or
-    /// deleted character at a plain caret is typing, anything else a step of
-    /// its own.
     fn record_typing(&mut self, ix: usize, previous: &str, cursor: usize) {
         let block = &self.document.blocks[ix];
         let id = block.id;
@@ -540,7 +429,6 @@ impl DocumentEditor {
             Some(_) if chars + 1 == previous_chars => Some(Typing::Delete),
             _ => None,
         };
-        // A word typed after whitespace starts a new step.
         let word_start = kind == Some(Typing::Insert)
             && caret.is_some_and(|at| {
                 block.text.get(..at).is_some_and(|before| before.ends_with(char::is_whitespace))
@@ -554,8 +442,6 @@ impl DocumentEditor {
         );
     }
 
-    /// Opens the slash menu after a `/` typed at the start of a block or
-    /// after whitespace, and keeps its query in sync while it is open.
     fn update_slash(&mut self, ix: usize, previous: &str, cursor: usize) {
         let block = &self.document.blocks[ix];
         let text = block.text.as_str();
@@ -599,9 +485,6 @@ impl DocumentEditor {
         }
     }
 
-    /// Converts a block in place, used by the slash menu and "Turn into".
-    /// An empty block becomes a divider followed by a new line; a block with
-    /// text keeps it and gets a divider inserted below.
     fn turn_into(&mut self, id: BlockId, kind: BlockKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.index(id) else { return };
         let caret = self.caret_offset(id, cx).unwrap_or(Caret::End);
@@ -654,10 +537,6 @@ impl DocumentEditor {
         self.slash.as_ref().is_some_and(|menu| menu.block == self.document.blocks[ix].id)
     }
 
-    // Keyboard. The input binds Enter, Backspace, arrows and Tab itself; the
-    // editor intercepts those actions in the capture phase and only stops
-    // them when it turns the key into a block-level edit.
-
     fn on_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ix, input)) = self.editing(window, cx) else { return };
         if self.slash_is_open(ix) {
@@ -668,7 +547,6 @@ impl DocumentEditor {
                 cx.notify();
                 return;
             }
-            // Nothing to choose: close the menu and let Enter be Enter.
             self.slash = None;
             cx.notify();
         }
@@ -710,7 +588,6 @@ impl DocumentEditor {
         }
 
         if at == 0 && !block.text.is_empty() {
-            // Enter at the start opens a line above and keeps the caret here.
             let above = blocks::continuation(block, "");
             let id = block.id;
             self.document.blocks.insert(ix, above);
@@ -747,7 +624,7 @@ impl DocumentEditor {
                 let target = self.document.blocks[into].id;
                 self.focus_block(target, Caret::At(offset), window, cx);
             }
-            Some(Merge::RemovedDivider { .. }) => {}
+            Some(Merge::RemovedDivider) => {}
             None => return,
         }
         self.changed(cx);
@@ -769,6 +646,14 @@ impl DocumentEditor {
         self.changed(cx);
     }
 
+    fn prev_text_block(&self, ix: usize) -> Option<BlockId> {
+        self.document.blocks[..ix].iter().rfind(|b| b.kind.has_text()).map(|b| b.id)
+    }
+
+    fn next_text_block(&self, ix: usize) -> Option<BlockId> {
+        self.document.blocks[ix + 1..].iter().find(|b| b.kind.has_text()).map(|b| b.id)
+    }
+
     fn on_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ix, input)) = self.editing(window, cx) else { return };
         if self.slash_is_open(ix) {
@@ -776,11 +661,11 @@ impl DocumentEditor {
             self.move_slash_selection(-1, cx);
             return;
         }
-        if ix == 0 || !on_edge_line(&input, Edge::First, cx) {
+        if !on_edge_line(&input, Edge::First, cx) {
             return;
         }
+        let Some(previous) = self.prev_text_block(ix) else { return };
         cx.stop_propagation();
-        let previous = self.document.blocks[ix - 1].id;
         self.focus_block(previous, Caret::End, window, cx);
     }
 
@@ -791,32 +676,32 @@ impl DocumentEditor {
             self.move_slash_selection(1, cx);
             return;
         }
-        if ix + 1 >= self.document.blocks.len() || !on_edge_line(&input, Edge::Last, cx) {
+        if !on_edge_line(&input, Edge::Last, cx) {
             return;
         }
+        let Some(next) = self.next_text_block(ix) else { return };
         cx.stop_propagation();
-        let next = self.document.blocks[ix + 1].id;
         self.focus_block(next, Caret::Start, window, cx);
     }
 
     fn on_move_left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ix, input)) = self.editing(window, cx) else { return };
-        if ix == 0 || !at_offset(&input, 0, cx) {
+        if !at_offset(&input, 0, cx) {
             return;
         }
+        let Some(previous) = self.prev_text_block(ix) else { return };
         cx.stop_propagation();
-        let previous = self.document.blocks[ix - 1].id;
         self.focus_block(previous, Caret::End, window, cx);
     }
 
     fn on_move_right(&mut self, _: &MoveRight, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ix, input)) = self.editing(window, cx) else { return };
         let end = input.read(cx).text().len();
-        if ix + 1 >= self.document.blocks.len() || !at_offset(&input, end, cx) {
+        if !at_offset(&input, end, cx) {
             return;
         }
+        let Some(next) = self.next_text_block(ix) else { return };
         cx.stop_propagation();
-        let next = self.document.blocks[ix + 1].id;
         self.focus_block(next, Caret::Start, window, cx);
     }
 
@@ -828,8 +713,6 @@ impl DocumentEditor {
         self.indent_focused(-1, window, cx);
     }
 
-    /// Tab indents list items; code blocks keep Tab for indentation and
-    /// other blocks ignore it rather than inserting a tab character.
     fn indent_focused(&mut self, delta: i8, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ix, _)) = self.editing(window, cx) else { return };
         if self.document.blocks[ix].kind == BlockKind::Code {
@@ -850,10 +733,6 @@ impl DocumentEditor {
         }
     }
 
-    /// Multi-line text is read like an imported Markdown file, so callouts,
-    /// cues and the app's own export paste back as the blocks they were;
-    /// single lines and code blocks use the input's own paste. How the pasted
-    /// blocks meet the text around the caret is [`blocks::paste`].
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ix, input)) = self.editing(window, cx) else { return };
         if self.document.blocks[ix].kind == BlockKind::Code {
@@ -876,7 +755,6 @@ impl DocumentEditor {
         let id = self.document.blocks[ix].id;
         self.document.blocks[ix].text = text;
         let (last, caret) = blocks::paste(&mut self.document.blocks, ix, selection, pasted);
-        // The block pasted into may have become a divider, or given way to the pasted blocks.
         match self.index(id) {
             Some(at) if self.document.blocks[at].kind.has_text() => self.sync_input(id, window, cx),
             _ => {
@@ -912,46 +790,6 @@ impl DocumentEditor {
         });
     }
 
-    // Selected divider.
-
-    fn select_previous(&mut self, _: &SelectPreviousBlock, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-1, window, cx);
-    }
-
-    fn select_next(&mut self, _: &SelectNextBlock, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(1, window, cx);
-    }
-
-    fn move_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.selected.and_then(|id| self.index(id)) else { return };
-        let Some(target) = ix.checked_add_signed(delta).and_then(|ix| self.document.blocks.get(ix)) else {
-            return;
-        };
-        let caret = if delta < 0 { Caret::End } else { Caret::Start };
-        self.focus_block(target.id, caret, window, cx);
-    }
-
-    fn delete_selected(&mut self, _: &DeleteSelectedBlock, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected {
-            self.delete_block(id, window, cx);
-        }
-    }
-
-    fn insert_below_selected(&mut self, _: &InsertParagraphBelow, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.selected.and_then(|id| self.index(id)) {
-            self.insert_after(ix, Block::paragraph(""), window, cx);
-        }
-    }
-
-    fn clear_selection(&mut self, _: &ClearBlockSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.take().is_some() {
-            self.set_focused(None, cx);
-            cx.notify();
-        }
-    }
-
-    // Block commands, shared by the block menu, the gutter and the keyboard.
-
     fn insert_after(&mut self, ix: usize, block: Block, window: &mut Window, cx: &mut Context<Self>) -> BlockId {
         let id = block.id;
         self.document.blocks.insert(ix + 1, block);
@@ -960,7 +798,6 @@ impl DocumentEditor {
         id
     }
 
-    /// The gutter's "+": a new paragraph below with the slash menu open.
     fn insert_with_menu(&mut self, after: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.index(after) else { return };
         let id = self.insert_after(ix, Block::paragraph("/"), window, cx);
@@ -998,9 +835,6 @@ impl DocumentEditor {
         let Some(ix) = self.index(id) else { return };
         self.document.blocks.remove(ix);
         self.inputs.remove(&id);
-        if self.selected == Some(id) {
-            self.selected = None;
-        }
         if self.document.blocks.is_empty() {
             self.document.blocks.push(Block::paragraph(""));
         }
@@ -1034,8 +868,6 @@ impl DocumentEditor {
             is_first: ix == 0,
             is_last: ix + 1 == self.document.blocks.len(),
         };
-        // Dismissing the menu returns focus to where it was opened from; a
-        // menu reopened over another keeps the first one's origin.
         let restore_focus = match self.block_menu.take() {
             Some(open) => open.restore_focus,
             None => window.focused(cx),
@@ -1060,11 +892,9 @@ impl DocumentEditor {
         cx.notify();
     }
 
-    /// Opens the block menu beside the focused block's text, where the drag
-    /// handle's menu would appear.
     fn open_focused_block_menu(&mut self, _: &OpenBlockMenu, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.focused else { return };
-        let Some(bounds) = self.geometry.borrow().row_bounds(id) else { return };
+        let Some(bounds) = self.row_bounds.borrow().get(&id).copied() else { return };
         let position = point(bounds.left() + window.rem_size() * render::GUTTER.0, bounds.top());
         self.open_block_menu(id, position, window, cx);
     }
@@ -1077,19 +907,16 @@ impl DocumentEditor {
         }
     }
 
-    /// Writes a block's model text into its input after a structural edit.
     fn sync_input(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         if self.inputs.contains_key(&id) {
             self.input(id, window, cx);
         }
     }
 
-    /// Focuses the block under a click on its rendered text. The block is
-    /// already where the pointer is, so the page does not scroll.
     fn click_text(&mut self, id: BlockId, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.block_menu = None;
         self.focus_block(id, Caret::At(offset), window, cx);
-        self.geometry.borrow_mut().cancel_reveal();
+        self.pending_reveal.set(None);
     }
 }
 
@@ -1104,8 +931,6 @@ enum Edge {
     Last,
 }
 
-/// Whether the caret is on the first or last visual line of the input, so
-/// Up / Down should leave the block.
 fn on_edge_line(input: &Entity<TextareaState>, edge: Edge, cx: &App) -> bool {
     let state = input.read(cx);
     let cursor = state.cursor();

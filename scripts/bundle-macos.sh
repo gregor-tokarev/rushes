@@ -10,8 +10,6 @@
 # Needs macOS (lipo, iconutil, codesign, hdiutil) and ImageMagick
 # (`brew install imagemagick`). Writes to $OUT_DIR (default target/bundle):
 #   Rushes.app, Rushes-<version>-macos-universal.dmg (or -<arch> for one binary)
-#   VideoCRM-<version>-macos-universal.dmg: the same app as VideoCRM.app, which
-#   copies from before the rename update themselves with
 set -euo pipefail
 
 [[ $# -ge 2 ]] || { echo "usage: $0 <version> <binary> [<binary>...]" >&2; exit 2; }
@@ -113,11 +111,6 @@ disk_image() {
 }
 dmg=$out/Rushes-$version-macos-$arch.dmg
 disk_image Rushes.app "$dmg"
-# VideoCRM's updater copies VideoCRM.app out of VideoCRM's disk image; the next
-# update, by Rushes, renames the bundle to Rushes.app.
-legacy_dmg=$out/VideoCRM-$version-macos-$arch.dmg
-disk_image VideoCRM.app "$legacy_dmg"
 
 echo "$app"
 echo "$dmg"
-echo "$legacy_dmg"

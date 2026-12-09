@@ -4,7 +4,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement, RenderOnce, SharedString,
-    StyleRefinement, Styled, TestSupportExt as _, Window, div,
+    StyleRefinement, Styled, Window, div,
 };
 
 /// The heading of a region within a page or tab: a title, actions on its
@@ -160,7 +160,7 @@ impl RenderOnce for Card {
             .children(heading)
             .children(self.children);
         match self.id {
-            Some(id) => card.id(id).test_support().into_any_element(),
+            Some(id) => card.id(id).into_any_element(),
             None => card.into_any_element(),
         }
     }
