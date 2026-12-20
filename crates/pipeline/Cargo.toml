@@ -3,7 +3,7 @@ name = "rushes-pipeline"
 description = "AI video-editing pipelines: drives a headless coding agent with Rushes' editing tools"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]

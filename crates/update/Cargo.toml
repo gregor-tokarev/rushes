@@ -3,7 +3,7 @@ name = "rushes-update"
 description = "Updates an installed copy of Rushes to its newest release on GitHub"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
